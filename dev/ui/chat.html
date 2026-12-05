@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CloseChat 聊天布局原型</title>
+<style>
+  :root { color-scheme:light; font:14px/1.5 system-ui,sans-serif; --surface:#fff; --panel:#f5f5f5; --ink:#242424; --muted:#555; --line:#dedede; --accent:#0f6cbd; --sent:#e7f1fb; }
+  :root[data-theme="dark"] { color-scheme:dark; --surface:#242424; --panel:#1b1b1b; --ink:#f5f5f5; --muted:#c7c7c7; --line:#444; --accent:#8ac5ff; --sent:#15324e; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100dvh; display:flex; flex-direction:column; color:var(--ink); background:var(--surface); }
+  header, footer, .controls { display:flex; flex-wrap:wrap; align-items:center; gap:12px; padding:12px 16px; border-bottom:1px solid var(--line); }
+  .controls, aside { background:var(--panel); }
+  .layout { flex:1; display:grid; grid-template-columns:minmax(13rem,18rem) minmax(0,1fr); }
+  aside { border-inline-end:1px solid var(--line); }
+  h1, h2, p { margin:0; }
+  h1, h2 { font-size:1rem; }
+  small, time { color:var(--muted); }
+  .row { padding:14px 16px; overflow-wrap:anywhere; background:var(--sent); }
+  main { min-width:0; display:grid; grid-template-rows:auto minmax(14rem,1fr) auto; }
+  .history { padding:16px; display:grid; align-content:start; gap:14px; }
+  .date { text-align:center; color:var(--muted); }
+  .message { max-width:min(80%,42rem); justify-self:start; min-width:0; }
+  .out { justify-self:end; }
+  .bubble { padding:8px 12px; border-radius:8px; background:var(--panel); white-space:pre-wrap; overflow-wrap:anywhere; }
+  .out .bubble { background:var(--sent); }
+  .metadata { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:4px; }
+  footer { border-top:1px solid var(--line); border-bottom:0; }
+  textarea { flex:1 1 12rem; min-width:0; padding:8px; resize:vertical; }
+  button, select, textarea { font:inherit; }
+  button { min-height:32px; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .hint { flex-basis:100%; }
+  [hidden] { display:none !important; }
+  @media(max-width:600px) { .layout { grid-template-columns:minmax(0,1fr); } aside { border-inline-end:0; border-bottom:1px solid var(--line); } .message { max-width:90%; } }
+</style>
+</head>
+<body>
+<section class="controls" aria-label="原型预览选项">
+  <strong>聊天布局原型</strong>
+  <label>预览状态 <select id="state"><option value="ready">正常</option><option value="loading">加载</option><option value="empty">空会话</option><option value="history-error">历史加载失败</option><option value="failed">发送失败</option><option value="offline">断线</option><option value="removed">非好友</option></select></label>
+  <button id="theme" type="button" aria-pressed="false">深色主题</button>
+</section>
+<div class="layout">
+  <aside aria-label="会话列表">
+    <header><h2>消息</h2><button id="connection" type="button" hidden>已断开，点击重连</button></header>
+    <div class="row" aria-current="true"><strong>alice-dev</strong><p><small>我已经看过接口契约了。</small></p></div>
+  </aside>
+  <main aria-label="私聊">
+    <header><div><h1>alice-dev</h1><small id="presence">Alice · 在线</small></div></header>
+    <section class="history" aria-label="消息历史">
+      <div><p id="history-state" role="status" hidden></p><button id="retry-history" type="button" hidden>重新加载历史</button></div>
+      <div class="date" data-message>2026 年 12 月 5 日</div>
+      <article class="message" data-message><p class="bubble">我已经看过接口契约了。这个长文本用于检查窄屏自动换行：packages/closechat/abcdefghijklmnopqrstuvwxyz0123456789</p><div class="metadata"><time datetime="2026-12-05T21:04:00+08:00">21:04</time></div></article>
+      <article class="message out" data-message><p class="bubble">好的，我会把失败用例一起补齐。</p><div class="metadata"><time datetime="2026-12-05T21:05:00+08:00">21:05</time><small id="delivery">已发送</small><button id="retry" type="button" hidden>重试</button></div></article>
+    </section>
+    <footer><textarea id="draft" aria-label="消息草稿" rows="2" placeholder="输入消息"></textarea><button type="button" disabled>发送</button><small class="hint" id="hint">原型仅预览输入区。</small></footer>
+  </main>
+</div>
+<script>
+  const byId = (id) => document.getElementById(id);
+  const state = byId('state');
+  const theme = byId('theme');
+  const hints = { loading:'正在加载历史…', empty:'发条消息开始聊天', 'history-error':'历史加载失败' };
+  function render() {
+    const value = state.value;
+    const historyHint = hints[value];
+    byId('history-state').hidden = !historyHint;
+    byId('history-state').textContent = historyHint || '';
+    byId('retry-history').hidden = value !== 'history-error';
+    for (const element of document.querySelectorAll('[data-message]')) element.hidden = Boolean(historyHint);
+    byId('connection').hidden = value !== 'offline';
+    byId('presence').textContent = value === 'removed' ? 'Alice · 非好友' : value === 'offline' ? 'Alice · 状态未知' : 'Alice · 在线';
+    byId('delivery').textContent = value === 'failed' ? '发送失败' : '已发送';
+    byId('retry').hidden = value !== 'failed';
+    byId('draft').disabled = value === 'removed';
+    byId('hint').textContent = value === 'removed' ? '已删除好友，重新添加后可以发送。' : value === 'offline' ? '连接已断开，草稿保留。' : '原型仅预览输入区。';
+  }
+  state.addEventListener('change', render);
+  for (const id of ['retry','retry-history','connection']) {
+    byId(id).addEventListener('click', () => { state.value = 'ready'; render(); state.focus(); });
+  }
+  theme.addEventListener('click', () => {
+    const isDark = document.documentElement.dataset.theme !== 'dark';
+    document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+    theme.setAttribute('aria-pressed', String(isDark));
+    theme.textContent = isDark ? '浅色主题' : '深色主题';
+  });
+  render();
+</script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+{
+  "name": "closechat",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.24.0",
+  "engines": {
+    "node": ">=24 <25",
+    "pnpm": ">=10 <11"
+  },
+  "scripts": {
+    "check": "node scripts/check-workspace.ts && node --test tests/workspace.test.ts tests/profile.test.ts tests/auth.test.ts && node packages/api-server/migrations/check-migrations.mjs",
+    "check:workspace": "node scripts/check-workspace.ts",
+    "check:local": "node scripts/check-workspace.ts --local",
+    "test": "node --test tests/workspace.test.ts tests/profile.test.ts tests/auth.test.ts && node packages/api-server/migrations/check-migrations.mjs",
+    "test:integration": "node --test packages/api-server/tests/*.integration.test.ts"
+  }
+}

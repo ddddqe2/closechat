@@ -1,0 +1,21 @@
+{
+  "name": "@closechat/api-server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@closechat/shared": "workspace:*",
+    "argon2": "^0.41.1",
+    "mysql2": "^3.14.0",
+    "@koa/bodyparser": "^5.1.2",
+    "koa": "^2.16.3",
+    "ioredis": "^5.8.2",
+    "ipaddr.js": "^2.3.0"
+  },
+  "scripts": { "typecheck": "tsc -p tsconfig.json" },
+  "devDependencies": {
+    "@types/koa": "^2.15.0",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.0"
+  }
+}
