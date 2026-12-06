@@ -9,10 +9,11 @@ import {
   Badge, Button, DialogActions, DialogBody, DialogContent, DialogSurface, DialogTitle,
   Field, Input, MenuItem, MenuList, MenuPopover, MenuTrigger, Spinner, Text, makeStyles, mergeClasses, tokens,
 } from '@fluentui/react-components';
-import { api, describeError, type Friend, type ProfileView } from '../api.ts';
-import { friendsStore, useStore } from '../stores.ts';
+import { ProfileDialog } from './profile.tsx';
+import { api, describeError, type Friend } from '../api.ts';
+import { friendsStore, upsertConversation, useStore } from '../stores.ts';
 import { navigate } from '../router.tsx';
-import { formatJoined, formatListTime } from '../format.ts';
+import { formatListTime } from '../format.ts';
 import {
   AvatarView, ConfirmDialog, EmptyState, ErrorState, FormError, LoadingState, PageHeader, PresenceBadge,
 } from '../ui.tsx';
@@ -50,9 +51,7 @@ export function FriendsPage() {
   const [lookupBusy, setLookupBusy] = useState(false);
   const [actionProblem, setActionProblem] = useState('');
   const [actionNotice, setActionNotice] = useState('');
-  const [profile, setProfile] = useState<ProfileView | null>(null);
-  const [profileBusy, setProfileBusy] = useState(false);
-  const [profileProblem, setProfileProblem] = useState('');
+  const [profile, setProfile] = useState<string | null>(null);
   const [removing, setRemoving] = useState<Friend | null>(null);
   const [removeBusy, setRemoveBusy] = useState(false);
   const [rowProblem, setRowProblem] = useState<Record<string, string>>({});
@@ -106,15 +105,6 @@ export function FriendsPage() {
     }
   };
 
-  const openProfile = async (username: string) => {
-    setProfile(null);
-    setProfileProblem('');
-    setProfileBusy(true);
-    try { setProfile(await api.profileOf(username)); }
-    catch (error) { setProfileProblem(describeError(error)); }
-    finally { setProfileBusy(false); }
-  };
-
   const remove = async (friend: Friend) => {
     setRemoveBusy(true);
     try {
@@ -128,12 +118,12 @@ export function FriendsPage() {
   };
 
   const startChat = async (username: string) => {
-    setProfileProblem('');
+    setRowProblem(previous => ({ ...previous, [username]: '' }));
     try {
       const opened = await api.openConversation(username);
-      setProfile(null);
-      navigate('/messages/' + opened.conversation_id);
-    } catch (error) { setProfileProblem(describeError(error)); }
+      if (opened.conversation) upsertConversation(opened.conversation);
+      navigate('/messages/' + opened.conversation_id + '?from=friends');
+    } catch (error) { setRowProblem(previous => ({ ...previous, [username]: describeError(error) })); }
   };
 
   return (
@@ -197,7 +187,7 @@ export function FriendsPage() {
                 </MenuTrigger>
                 <MenuPopover>
                   <MenuList>
-                    <MenuItem onClick={() => void openProfile(friend.username)}>查看资料</MenuItem>
+                    <MenuItem onClick={() => setProfile(friend.username)}>查看资料</MenuItem>
                     <MenuItem onClick={() => setRemoving(friend)}>删除好友</MenuItem>
                   </MenuList>
                 </MenuPopover>
@@ -242,47 +232,7 @@ export function FriendsPage() {
         </DialogSurface>
       </AppDialog>
 
-      <AppDialog open={profile !== null || profileBusy} onOpenChange={(_, data) => { if (!data.open) { setProfile(null); setProfileBusy(false); } }}>
-        <DialogSurface>
-          <DialogBody>
-            <DialogTitle>{profile?.username ?? '资料'}</DialogTitle>
-            <DialogContent>
-              {profileBusy && !profile ? <LoadingState label="正在加载资料" /> : null}
-              {profile ? (
-                <div className={styles.profileGrid}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                    <AvatarView name={profile.nickname ?? profile.username} src={profile.avatar} size={56} />
-                    <div>
-                      <Text weight="semibold">{profile.username}</Text>
-                      {profile.nickname && profile.nickname !== profile.username
-                        ? <div><Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>{profile.nickname}</Text></div> : null}
-                    </div>
-                  </div>
-                  <div className={styles.keyValue}><Text className={styles.key}>简介</Text>
-                    <Text className={styles.value}>{profile.bio || '未公开'}</Text></div>
-                  <div className={styles.keyValue}><Text className={styles.key}>加入时间</Text>
-                    <Text className={styles.value}>{formatJoined(profile.joinedAt)}</Text></div>
-                  <div className={styles.keyValue}><Text className={styles.key}>在线状态</Text>
-                    <PresenceBadge presence={profile.presence ?? 'unknown'} /></div>
-                  <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
-                    主页只展示身份与社交元信息，不包含任何消息内容。
-                  </Text>
-                </div>
-              ) : null}
-              <FormError message={profileProblem} />
-            </DialogContent>
-            <DialogActions>
-              <Button appearance="secondary" onClick={() => { setProfile(null); }}>关闭</Button>
-              {profile && !state.friends.some(friend => friend.username === profile.username) ? (
-                <Button appearance="secondary" onClick={() => void api.friendAction('request', profile.username)
-                  .then(() => setProfileProblem('好友请求已发送'))
-                  .catch(error => setProfileProblem(describeError(error)))}>添加好友</Button>
-              ) : null}
-              {profile ? <Button appearance="primary" onClick={() => void startChat(profile.username)}>发消息</Button> : null}
-            </DialogActions>
-          </DialogBody>
-        </DialogSurface>
-      </AppDialog>
+      {profile ? <ProfileDialog key={profile} username={profile} onClose={() => setProfile(null)} /> : null}
 
       <ConfirmDialog
         open={removing !== null}

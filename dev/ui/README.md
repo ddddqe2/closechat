@@ -20,10 +20,19 @@ Start-Process ./dev/ui/chat.html
 | 会话行、未读、非好友标记 | `GET /api/v1/conversations` 与 `conversation.update`，数据在 `conversationsStore` |
 | 聊天顶栏与在线三态 | `ConversationState.presence` 与 `presence.update` |
 | 日期分隔、气泡时间、发送中/失败重试 | `message.new`、`message.ack`、8 秒确认超时、同 `client_msg_id` 重试 |
+| 气泡两侧头像（点开资料） | `AvatarView` + `ProfileDialog`，数据来自 `GET /api/v1/profiles/by-name/:username` |
+| 窄屏独立聊天页 | 路由 `/chat/:id`：隐藏会话列表与侧栏，单页全宽，返回回到 `/messages` |
+| 个人主页 | 路由 `/:username`（保留名走 `/profiles/:username`），字段由服务端可见性投影决定 |
 | 断线与重连按钮 | `socketStore` 状态机；重连后 `sync.request` 补偿 |
 | “加载更早”与“没有更多” | `GET /conversations/:id/messages?before_seq=` 分页 |
 | 好友行、待处理请求、接受/拒绝 | `GET /api/v1/friends`、`/friends/requests`、`/friends/accept|reject` |
 | 资料引导三步 | `/welcome` 路由与 `api.updateProfile` |
+
+## 本轮同步的差异
+
+- 气泡结构改为 `头像 + （气泡 + 时间）` 两列：自己一侧头像在右，对方在左，时间始终在气泡下方，不再跑到气泡左侧。
+- 窄屏聊天不再与列表同屏，进入 `/chat/:id` 的工作由正式路由承担；原型只模拟单页布局。
+- 个人主页与资料弹窗共用同一份可见性投影，删除好友收进「更多」菜单，在线状态紧跟用户名。
 
 ## 纪律
 

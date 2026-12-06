@@ -52,7 +52,7 @@ export function LoginPage({ prefill, registered }: { prefill: string; registered
     setBusy(true);
     try {
       await signIn(canonical, password);
-      navigate('/messages', { replace: true });
+
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) setProblem('用户名或密码不正确');
       else setProblem(describeError(error));

@@ -14,9 +14,10 @@ import { PageTransition, RouteProgress } from './motion.tsx';
 import { matchRoute, navigate, usePath } from './router.tsx';
 import { LoginPage, RegisterPage } from './pages/auth.tsx';
 import { OnboardingPage, hasFinishedOnboarding } from './pages/onboarding.tsx';
-import { MessagesPage } from './pages/messages.tsx';
+import { ChatOnlyPage, MessagesPage } from './pages/messages.tsx';
 import { FriendsPage } from './pages/friends.tsx';
 import { SettingsPage } from './pages/settings.tsx';
+import { ProfilePage, profileUsername } from './pages/profile.tsx';
 
 const useStyles = makeStyles({
   boot: {
@@ -58,19 +59,24 @@ export function App() {
     });
   }, [session.phase]);
 
-  const requiresAuth = !path.startsWith('/login') && !path.startsWith('/register');
+  const username = profileUsername(path);
+  const authRoute = /^\/(login|register)(?:\/?(?:\?|$))/.test(path);
+  const requiresAuth = !authRoute && !username;
   useEffect(() => {
     if (session.phase === 'booting') return;
     if (session.phase === 'unauthenticated' && requiresAuth) navigate('/login', { replace: true });
-    if (session.phase === 'authenticated' && !requiresAuth) navigate('/messages', { replace: true });
-  }, [requiresAuth, session.phase]);
+    if (session.phase === 'authenticated' && authRoute) {
+      const next = queryValue(path, 'next');
+      navigate(profileUsername(next) ? next : '/messages', { replace: true });
+    }
+  }, [authRoute, path, requiresAuth, session.phase]);
 
   useEffect(() => {
     if (session.phase !== 'authenticated' || !session.identity) return;
     if (hasFinishedOnboarding(session.identity.account_id)) return;
-    if (path.startsWith('/welcome')) return;
+    if (path.startsWith('/welcome') || username || authRoute) return;
     navigate('/welcome', { replace: true });
-  }, [path, session.identity, session.phase]);
+  }, [authRoute, path, session.identity, session.phase, username]);
 
   const leave = useCallback(async () => {
     setSignOutBusy(true);
@@ -82,13 +88,14 @@ export function App() {
 
   const authPath = path.startsWith('/register') ? 'register' : 'login';
   const outerPath = session.phase === 'booting' ? 'boot'
-    : session.phase !== 'authenticated' || !session.identity || !session.profile ? authPath
+    : session.phase !== 'authenticated' || !session.identity || !session.profile ? (username ? 'public-profile:' + username : authPath)
       : path.startsWith('/welcome') ? 'welcome' : 'workspace';
 
   function renderPage() {
     if (session.phase === 'booting') return <BootScreen label="正在恢复会话" />;
 
     if (session.phase !== 'authenticated' || !session.identity || !session.profile) {
+      if (username) return <ProfilePage key={username} username={username} authenticated={false} />;
       const route = path.startsWith('/register') ? 'register' : 'login';
       const content = route === 'register'
         ? <RegisterPage />
@@ -111,7 +118,10 @@ export function App() {
 
     const section: Section = path.startsWith('/friends') ? 'friends' : path.startsWith('/settings') ? 'settings' : 'messages';
     const conversationMatch = matchRoute('/messages/:id', path);
-    const page = section === 'friends' ? <FriendsPage />
+    const chatMatch = matchRoute('/chat/:id', path);
+    const page = username ? <ProfilePage key={username} username={username} authenticated />
+      : chatMatch ? <ChatOnlyPage key={chatMatch.id} conversationId={chatMatch.id!} />
+      : section === 'friends' ? <FriendsPage />
       : section === 'settings' ? <SettingsPage />
         : conversationMatch ? <MessagesPage conversationId={conversationMatch.id!} /> : <MessagesPage />;
 

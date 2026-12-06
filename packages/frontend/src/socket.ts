@@ -97,20 +97,20 @@ export class ChatSocket {
     const socket = this.socket;
     if (!wire || !socket || socket.readyState !== WebSocket.OPEN) throw new Error('socket_not_ready');
     const timestamp = Math.floor(Date.now() / 1000);
-    let msgId = (BigInt(timestamp) << 32n) | BigInt(Math.floor(Math.random() * 0xffff_fffc) & 0xffff_fffc);
+    let msgId = (BigInt(timestamp) << 32n) | BigInt((Math.floor(Math.random() * 0x1_0000_0000) & 0xffff_fffc) >>> 0);
     if (msgId <= wire.lastMsgId) msgId = wire.lastMsgId + 4n;
     const seqNo = wire.seqNo + 1;
+    wire.seqNo = seqNo;
+    wire.lastMsgId = msgId;
     void sealMessage(this.options.keys.authKey, new TextEncoder().encode(JSON.stringify({ text })), 'client-to-server', {
       salt: wire.salt, sessionId: wire.sessionId, msgId, seqNo, timestamp,
     }).then((sealed) => {
       if (this.socket !== socket || this.wire !== wire || socket.readyState !== WebSocket.OPEN) return;
-      wire.seqNo = seqNo;
-      wire.lastMsgId = msgId;
       this.emit({
         type: 'message.send', request_id: localId, client_msg_id: localId,
         conversation_id: conversationId, chat_type: 'cloud', ciphertext: bytesToBase64(sealed),
       });
-    });
+    }).catch(() => this.handle({ type: 'error', request_id: localId, code: 'internal', message: '消息加密或发送失败' }));
     return localId;
   }
 

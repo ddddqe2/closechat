@@ -23,7 +23,7 @@
   .toolbar button { font:inherit; padding:6px 10px; border-radius:8px; border:1px solid var(--line); background:var(--surface); color:inherit; cursor:pointer; }
   .toolbar button[aria-pressed="true"] { border-color:var(--accent); color:var(--accent); }
   .stage { flex:1; min-height:0; display:flex; justify-content:center; padding:12px; overflow:auto; }
-  .frame { width:var(--frame,960px); max-width:100%; min-height:0; display:flex; flex-direction:column;
+  .frame { width:var(--frame,960px); max-width:100%; min-height:0; display:flex; flex-direction:column; height:min(760px, 90vh);
            border:1px solid var(--line); border-radius:12px; overflow:hidden; background:var(--surface); }
   .app { flex:1; min-height:0; display:grid; grid-template-columns:240px minmax(0,1fr); }
   @media (max-width:720px) { .app { grid-template-columns:1fr; } .side { display:none; } }
@@ -50,8 +50,12 @@
   .chat-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:12px 14px; border-bottom:1px solid var(--line); }
   .messages { flex:1; min-height:0; overflow:auto; padding:12px 16px; display:flex; flex-direction:column; gap:8px; }
   .divider { align-self:center; color:var(--muted); font-size:12px; background:var(--panel); padding:1px 8px; border-radius:10px; }
-  .bubble-wrap { display:flex; flex-direction:column; max-width:min(78%,34rem); }
-  .bubble-wrap.own { align-self:flex-end; align-items:flex-end; }
+  .bubble-wrap { display:flex; gap:8px; align-items:flex-start; max-width:min(92%,34rem); }
+  .bubble-wrap.own { align-self:flex-end; flex-direction:row-reverse; }
+  .bubble-stack { display:flex; flex-direction:column; align-items:flex-start; min-width:0; width:fit-content; }
+  .bubble-wrap.own .bubble-stack { align-items:flex-end; }
+  .bubble-avatar { width:32px; height:32px; border-radius:50%; background:var(--accent-soft); color:var(--accent);
+                   display:grid; place-items:center; font-size:11px; font-weight:600; flex:none; border:1px solid var(--line2); }
   .bubble { padding:8px 12px; border-radius:12px; background:var(--panel); white-space:pre-wrap; overflow-wrap:anywhere; }
   .bubble.own { background:var(--accent-soft); }
   .meta { display:flex; gap:6px; font-size:11px; color:var(--muted); }
@@ -134,7 +138,11 @@
       ? '<div class="meta"><span>' + time + '</span>' + (status === 'sending' ? '<span>发送中</span>' : '')
         + (status === 'failed' ? '<span class="fail">发送失败，点击重试</span>' : '') + '</div>'
       : '<div class="meta"><span>' + time + '</span></div>';
-    return '<div class="bubble-wrap' + (own ? ' own' : '') + '"><div class="bubble' + (own ? ' own' : '') + '">' + text + '</div>' + meta + '</div>';
+    const avatar = own
+      ? '<span class="bubble-avatar">ME</span>'
+      : '<button class="bubble-avatar" type="button" aria-label="查看资料">OP</button>';
+    return '<div class="bubble-wrap' + (own ? ' own' : '') + '">' + avatar
+      + '<div class="bubble-stack"><div class="bubble' + (own ? ' own' : '') + '">' + text + '</div>' + meta + '</div></div>';
   }
 
   function chatView() {

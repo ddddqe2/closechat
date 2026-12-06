@@ -43,6 +43,8 @@ export interface ProfileView {
   bio?: string;
   joinedAt?: string;
   presence?: 'online' | 'offline' | 'unknown';
+  relationship: 'guest' | 'self' | 'friend' | 'available' | 'pending_in' | 'pending_out';
+  homepageAvailable: boolean;
 }
 
 export interface Friend {
@@ -175,7 +177,7 @@ export const api = {
   updateProfile: (patch: { username?: string; nickname?: string; bio?: string; avatar?: string | null; privacy?: Partial<PrivacySettings> }) =>
     call<UserProfile>(EP.profile.self, { method: 'PATCH', body: JSON.stringify(patch) }),
   lookup: (username: string) => call<{ result: { username: string; avatar: string | null; relationship: 'available' | 'friend' | 'pending' | 'self' } | null }>(EP.profile.lookup + '?username=' + encodeURIComponent(username)),
-  profileOf: (username: string) => call<ProfileView>(EP.profile.byUsername(username)),
+  profileOf: (username: string, card = false) => call<ProfileView>(EP.profile.byUsername(username) + (card ? '?view=card' : '')),
   friends: () => call<{ friends: Friend[] }>(EP.friends.list),
   requests: () => call<{ requests: FriendRequest[] }>(EP.friends.requests),
   friendAction: (action: 'request' | 'accept' | 'reject' | 'remove', username: string) => send<{ status: string }>(EP.friends[action], { username }),

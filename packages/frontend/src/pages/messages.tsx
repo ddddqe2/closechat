@@ -13,19 +13,20 @@ import { api, describeError, type Conversation, type HistoryMessage } from '../a
 import { conversationsStore, sessionStore, useStore } from '../stores.ts';
 import { socketStore, socketStore as socketStatus } from '../socket.ts';
 import { useSocket } from '../socket-context.tsx';
-import { navigate } from '../router.tsx';
+import { ProfileDialog } from './profile.tsx';
+import { navigate, usePath } from '../router.tsx';
 import { formatClock, formatDayDivider, formatListTime, startOfDay } from '../format.ts';
 import { AvatarView, EmptyState, ErrorState, LoadingState, PageHeader, PresenceBadge } from '../ui.tsx';
 
 const useStyles = makeStyles({
-  root: { display: 'grid', gridTemplateColumns: '320px minmax(0, 1fr)', height: '100%', minHeight: 0 },
+  root: { display: 'grid', gridTemplateColumns: 'minmax(180px, 30%) minmax(0, 1fr)', height: '100%', minHeight: 0, '@media (max-width: 767px)': { gridTemplateColumns: 'minmax(0, 1fr)' } },
   listPane: {
     display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0,
     borderRight: '1px solid ' + tokens.colorNeutralStroke2,
   },
   chatPane: { display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, backgroundColor: tokens.colorNeutralBackground1 },
-  hiddenNarrow: { '@media (max-width: 720px)': { display: 'none' } },
-  onlyNarrow: { display: 'none', '@media (max-width: 720px)': { display: 'flex' } },
+  hiddenNarrow: { '@media (max-width: 767px)': { display: 'none' } },
+  onlyNarrow: { display: 'none', '@media (max-width: 767px)': { display: 'flex' } },
   listBody: { flexGrow: 1, overflowY: 'auto', minHeight: 0 },
   row: {
     display: 'flex', alignItems: 'center', gap: '10px', width: '100%', textAlign: 'left',
@@ -34,6 +35,7 @@ const useStyles = makeStyles({
     ':hover': { backgroundColor: tokens.colorNeutralBackground2Hover },
   },
   rowActive: { backgroundColor: tokens.colorNeutralBackground1Selected },
+  rowAvatar: { border: 'none', background: 'none', padding: 0, display: 'flex', flexShrink: 0, cursor: 'pointer', borderRadius: tokens.borderRadiusCircular },
   rowMain: { display: 'flex', flexDirection: 'column', flexGrow: 1, minWidth: 0, gap: '2px' },
   rowTitle: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 },
   ellipsis: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
@@ -47,11 +49,19 @@ const useStyles = makeStyles({
     fontSize: tokens.fontSizeBase100, color: tokens.colorNeutralForeground3,
     backgroundColor: tokens.colorNeutralBackground2, padding: '2px 8px', borderRadius: tokens.borderRadiusCircular,
   },
-  bubbleRow: { display: 'flex', flexDirection: 'column', maxWidth: 'min(78%, 36rem)' },
-  bubbleRowOwn: { alignSelf: 'flex-end', alignItems: 'flex-end' },
+  bubbleRow: { display: 'flex', alignSelf: 'flex-start', alignItems: 'flex-start', gap: '8px', maxWidth: 'min(92%, 36rem)' },
+  bubbleRowOwn: { alignSelf: 'flex-end', flexDirection: 'row-reverse' },
+  bubbleStack: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', minWidth: 0, width: 'fit-content' },
+  bubbleStackOwn: { alignItems: 'flex-end' },
+  chatOverlay: {
+    position: 'fixed', inset: 0, zIndex: 12, display: 'flex', flexDirection: 'column',
+    backgroundColor: tokens.colorNeutralBackground1,
+  },
+  avatarButton: { minWidth: '36px', width: '36px', height: '36px', padding: 0, flexShrink: 0 },
   bubble: {
     padding: '8px 12px', borderRadius: tokens.borderRadiusLarge, backgroundColor: tokens.colorNeutralBackground2,
     whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: tokens.fontSizeBase300,
+    width: 'fit-content', maxWidth: '100%',
   },
   bubbleOwn: { backgroundColor: tokens.colorBrandBackground2, color: tokens.colorNeutralForeground1 },
   bubbleMeta: { fontSize: tokens.fontSizeBase100, color: tokens.colorNeutralForeground3, marginTop: '2px', display: 'flex', gap: '6px', alignItems: 'center' },
@@ -76,6 +86,12 @@ interface UiMessage {
 }
 
 const pendingTimeoutMs = 8000;
+
+/** Phones get a dedicated chat route so the list and the thread never split the screen. */
+function narrowScreen(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    && window.matchMedia('(max-width: 767px)').matches;
+}
 
 function storedKey(conversationId: string, seq: number): string {
   return conversationId + ':' + seq;
@@ -116,9 +132,11 @@ export function MessagesPage({ conversationId }: { conversationId?: string }) {
   useEffect(() => { if (state.phase === 'idle') void load(); }, [load, state.phase]);
 
   const active = conversationId ? state.conversations.find(entry => entry.conversation_id === conversationId) ?? null : null;
+  const [listProfile, setListProfile] = useState<string | null>(null);
 
   return (
     <div className={styles.root}>
+      {listProfile ? <ProfileDialog key={listProfile} username={listProfile} onClose={() => setListProfile(null)} /> : null}
       <section className={mergeClasses(styles.listPane, conversationId ? styles.hiddenNarrow : '')}>
         <PageHeader title="消息" actions={<ConnectionStatus />} />
         <div className={styles.listBody}>
@@ -130,8 +148,11 @@ export function MessagesPage({ conversationId }: { conversationId?: string }) {
             <button key={conversation.conversation_id} type="button"
               className={mergeClasses(styles.row, conversation.conversation_id === conversationId ? styles.rowActive : '')}
               aria-current={conversation.conversation_id === conversationId ? 'true' : undefined}
-              onClick={() => navigate('/messages/' + conversation.conversation_id)}>
-              <AvatarView name={conversation.peer_nickname || conversation.peer_username} src={conversation.peer_avatar} size={40} />
+              onClick={() => navigate(narrowScreen() ? '/chat/' + conversation.conversation_id : '/messages/' + conversation.conversation_id)}>
+              <button type="button" className={styles.rowAvatar} aria-label={'查看 ' + conversation.peer_username + ' 的资料'}
+                onClick={(event) => { event.stopPropagation(); setListProfile(conversation.peer_username); }}>
+                <AvatarView name={conversation.peer_nickname || conversation.peer_username} src={conversation.peer_avatar} size={40} />
+              </button>
               <span className={styles.rowMain}>
                 <span className={styles.rowTitle}>
                   <Text weight="semibold" className={styles.ellipsis}>{conversation.peer_username}</Text>
@@ -162,7 +183,7 @@ export function MessagesPage({ conversationId }: { conversationId?: string }) {
   );
 }
 
-function ChatPane({ conversation }: { conversation: Conversation }) {
+function ChatPane({ conversation, backTo = '/messages' }: { conversation: Conversation; backTo?: string }) {
   const styles = useStyles();
   const socket = useSocket();
   const accountId = sessionStore.get().identity?.account_id ?? '';
@@ -361,12 +382,19 @@ function ChatPane({ conversation }: { conversation: Conversation }) {
   }, [messages]);
 
   const peerName = conversation.peer_username;
-  const subtitle = (
-    <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-      <PresenceBadge presence={conversation.presence} />
-      {conversation.is_friend ? null : <Badge size="small" appearance="outline" color="warning">非好友</Badge>}
-    </span>
-  );
+  const self = useStore(sessionStore).profile;
+  const path = usePath();
+  const back = new URLSearchParams(path.split('?')[1]).get('from') === 'friends' ? '/friends' : backTo;
+  const [profileName, setProfileName] = useState<string | null>(null);
+  const avatar = (own: boolean) => {
+    const name = own ? self?.username : peerName;
+    const image = own ? self?.avatar : conversation.peer_avatar;
+    return <Button appearance="subtle" className={styles.avatarButton} aria-label={'查看 ' + (name ?? '') + ' 的资料'}
+      disabled={!name} onClick={() => setProfileName(name ?? null)}>
+      <AvatarView name={name ?? ''} src={image ?? null} size={32} />
+    </Button>;
+  };
+  const subtitle = conversation.is_friend ? undefined : <Badge size="small" appearance="outline" color="warning">非好友</Badge>;
 
   const reason = !conversation.is_friend ? '已删除好友，无法发送消息'
     : status.state !== 'ready' ? '连接中，暂不能发送'
@@ -378,8 +406,12 @@ function ChatPane({ conversation }: { conversation: Conversation }) {
         title={<span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <Button className={styles.onlyNarrow} appearance="secondary" size="small"
             style={{ color: tokens.colorNeutralForeground1, textDecoration: 'none' }}
-            onClick={() => navigate('/messages')}>返回</Button>
-          {peerName}
+            onClick={() => navigate(back)}>返回</Button>
+          <span style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+            {avatar(false)}
+            <span className={styles.ellipsis}>{peerName}</span>
+            {conversation.is_friend ? <PresenceBadge presence={status.state === 'ready' && status.synced ? conversation.presence : 'unknown'} /> : null}
+          </span>
         </span>}
         subtitle={subtitle}
       />
@@ -419,20 +451,24 @@ function ChatPane({ conversation }: { conversation: Conversation }) {
           ? <div key={item.key} className={styles.divider}><span className={styles.dividerText}>{item.label}</span></div>
           : (
             <div key={item.key} className={mergeClasses(styles.bubbleRow, item.message.own ? styles.bubbleRowOwn : '')}>
-              <div className={mergeClasses(styles.bubble, item.message.own ? styles.bubbleOwn : '')}>{item.message.text}</div>
-              <div className={styles.bubbleMeta}>
-                <span>{formatClock(item.message.at)}</span>
-                {item.message.status === 'sending' ? <span>发送中</span> : null}
-                {item.message.status === 'failed' ? (
-                  <button type="button" className={styles.retry}
-                    onClick={() => send(item.message.text, item.message.clientMsgId ?? undefined)}>发送失败，点击重试</button>
-                ) : null}
+              {avatar(item.message.own)}
+              <div className={mergeClasses(styles.bubbleStack, item.message.own ? styles.bubbleStackOwn : '')}>
+                <div className={mergeClasses(styles.bubble, item.message.own ? styles.bubbleOwn : '')}>{item.message.text}</div>
+                <div className={styles.bubbleMeta}>
+                  <span>{formatClock(item.message.at)}</span>
+                  {item.message.status === 'sending' ? <span>发送中</span> : null}
+                  {item.message.status === 'failed' ? (
+                    <button type="button" className={styles.retry}
+                      onClick={() => send(item.message.text, item.message.clientMsgId ?? undefined)}>发送失败，点击重试</button>
+                  ) : null}
+                </div>
               </div>
             </div>
           ))}
       </div>
       {problem && phase === 'ready' ? <Text size={200} role="alert" style={{ color: tokens.colorPaletteRedForeground1, padding: '0 16px' }}>{problem}</Text> : null}
       {notice ? <Text size={200} style={{ padding: '0 16px', color: tokens.colorNeutralForeground3 }}>{notice}</Text> : null}
+      {profileName ? <ProfileDialog key={profileName} username={profileName} onClose={() => setProfileName(null)} /> : null}
       <div className={styles.composer}>
         {reason ? <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>{reason}</Text> : null}
         <div className={styles.composerRow}>
@@ -455,6 +491,39 @@ function ChatPane({ conversation }: { conversation: Conversation }) {
         </div>
       </div>
     </>
+  );
+}
+
+/**
+ * Phone-sized chat: the conversation list and the chat never share a screen, so this route
+ * renders one pane at full width with its own back action instead of the three-column shell.
+ */
+export function ChatOnlyPage({ conversationId }: { conversationId: string }) {
+  const styles = useStyles();
+  const state = useStore(conversationsStore);
+  const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>(state.phase === 'ready' ? 'ready' : 'loading');
+  const [problem, setProblem] = useState('');
+  const load = useCallback(async () => {
+    setPhase('loading');
+    try {
+      const result = await api.conversations();
+      conversationsStore.set({ phase: 'ready', conversations: result.conversations, error: '' });
+      setPhase('ready');
+    } catch (error) {
+      setProblem(describeError(error));
+      setPhase('error');
+    }
+  }, []);
+  useEffect(() => { if (state.phase !== 'ready') void load(); }, [load, state.phase]);
+  const conversation = state.conversations.find(entry => entry.conversation_id === conversationId) ?? null;
+  return (
+    // Overlay instead of hiding the shell: the outgoing page keeps its exact geometry while
+    // this one slides over it, so the route transition never reflows the previous screen.
+    <section className={styles.chatOverlay} role="dialog" aria-label="聊天">
+      {conversation ? <ChatPane key={conversation.conversation_id} conversation={conversation} backTo="/messages" />
+        : phase === 'error' ? <ErrorState message={problem || '会话加载失败'} onRetry={() => void load()} />
+          : <LoadingState label="正在加载会话" />}
+    </section>
   );
 }
 

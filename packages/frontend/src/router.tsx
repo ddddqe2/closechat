@@ -44,7 +44,9 @@ export function matchRoute(pattern: string, path: string): Record<string, string
   for (let index = 0; index < want.length; index++) {
     const segment = want[index]!;
     const value = got[index]!;
-    if (segment.startsWith(':')) params[segment.slice(1)] = decodeURIComponent(value);
+    if (segment.startsWith(':')) {
+      try { params[segment.slice(1)] = decodeURIComponent(value); } catch { return null; }
+    }
     else if (segment !== value) return null;
   }
   return params;

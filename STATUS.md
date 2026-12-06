@@ -2,6 +2,24 @@
 
 最新一轮写在最前，往下是更早的轮次，判据以最新一轮的证据为准。
 
+## 2026-12-06 个人主页、资料卡、气泡与移动端聊天
+
+- 新增 `GET /api/v1/profiles/by-name/:username`：返回关系态与按可见性裁剪的资料；匿名可读公开主页，`?view=card` 只对好友放宽基础身份。头像按 data URL 字符串返回，修正了原先把结构化对象直接交给前端的错误。
+- 新增 [个人主页](packages/frontend/src/pages/profile.tsx)：`/:username` 路由（保留名走 `/profiles/:username`），未登录先登录再回跳；主页与资料弹窗共用同一组件，删除好友收进「更多」菜单，在线状态紧跟用户名。
+- 资料弹窗按 `open` 状态挂载、在 `onExited` 后才卸载，退场动画不再被立即卸载吃掉。
+- 聊天页气泡改为「头像 + 气泡/时间」两列：自己一侧头像在右，时间固定在气泡下方；点任意头像打开资料卡。
+- 窄屏新增 `/chat/:id` 单页聊天：挂载为 `position:fixed; inset:0` 的覆盖层，带自己的顶栏与输入区，外壳保持原样挂在下面。这样切页动画里上一个页面几何不变，只是被盖住；返回回到 `/messages`。
+- 消息列表头像改为可点按钮，直接打开资料卡，不再依赖进入会话后再看。
+- 发送链路修正 `message.send` 的 `msgId` 随机位掩码溢出（`Math.random()*0xffff_fffc` 可能超过 2^32，产生负 bigint 被服务端拒绝），并让加密失败立即标失败而不是等 8 秒超时。
+
+实测：`node scripts/check-workspace.ts` 通过；crypto/profile/policy/listener/protocol/presence 共 41 项通过；前端与 api-server 的 `tsc` 均 0 错误；真实浏览器量取主页 390px 与 1440px 均 `overflowX=0`。
+
+未验证：登录态下的聊天页与资料卡（需要账号会话），以及删除好友后的非好友态。
+
+历史分页修正：`resolveHistoryQuery` 统一判定——无游标取最新一页（倒序），`after_seq` 才是唯一正序的补偿读法；内存仓储与 MySQL 适配器返回形状对齐（同为页内升序）。`tests/s0/history.test.ts` 用 120 条消息锁定首屏是 71–120、上一页是 21–70。
+
+已知缺口：消息列表一次性拉取，服务端上限 200 条，没有分页参数；消息历史有分页。
+
 ## 2026-12-06 CI 改造与三平台归档
 
 - `.github/workflows/ci.yml` 按包分闸门（shared / api-server / ws-server / frontend），frontend 做双入口构建并上传产物，
