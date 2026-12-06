@@ -3,89 +3,256 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CloseChat 聊天布局原型</title>
+<title>CloseChat 界面原型</title>
 <style>
-  :root { color-scheme:light; font:14px/1.5 system-ui,sans-serif; --surface:#fff; --panel:#f5f5f5; --ink:#242424; --muted:#555; --line:#dedede; --accent:#0f6cbd; --sent:#e7f1fb; }
-  :root[data-theme="dark"] { color-scheme:dark; --surface:#242424; --panel:#1b1b1b; --ink:#f5f5f5; --muted:#c7c7c7; --line:#444; --accent:#8ac5ff; --sent:#15324e; }
+  :root {
+    color-scheme: light;
+    --surface:#fff; --panel:#f5f5f5; --panel2:#fafafa; --ink:#242424; --muted:#616161;
+    --line:#e0e0e0; --line2:#ededed; --accent:#0f6cbd; --accent-soft:#e7f1fb; --danger:#c42b1c; --ok:#0e700e;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --surface:#1b1a19; --panel:#242424; --panel2:#2b2a29; --ink:#f5f5f5; --muted:#c7c7c7;
+    --line:#3d3d3d; --line2:#333; --accent:#8ac5ff; --accent-soft:#15324e; --danger:#ff99a4; --ok:#9fd89f;
+  }
   * { box-sizing:border-box; }
-  body { margin:0; min-height:100dvh; display:flex; flex-direction:column; color:var(--ink); background:var(--surface); }
-  header, footer, .controls { display:flex; flex-wrap:wrap; align-items:center; gap:12px; padding:12px 16px; border-bottom:1px solid var(--line); }
-  .controls, aside { background:var(--panel); }
-  .layout { flex:1; display:grid; grid-template-columns:minmax(13rem,18rem) minmax(0,1fr); }
-  aside { border-inline-end:1px solid var(--line); }
-  h1, h2, p { margin:0; }
-  h1, h2 { font-size:1rem; }
-  small, time { color:var(--muted); }
-  .row { padding:14px 16px; overflow-wrap:anywhere; background:var(--sent); }
-  main { min-width:0; display:grid; grid-template-rows:auto minmax(14rem,1fr) auto; }
-  .history { padding:16px; display:grid; align-content:start; gap:14px; }
-  .date { text-align:center; color:var(--muted); }
-  .message { max-width:min(80%,42rem); justify-self:start; min-width:0; }
-  .out { justify-self:end; }
-  .bubble { padding:8px 12px; border-radius:8px; background:var(--panel); white-space:pre-wrap; overflow-wrap:anywhere; }
-  .out .bubble { background:var(--sent); }
-  .metadata { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:4px; }
-  footer { border-top:1px solid var(--line); border-bottom:0; }
-  textarea { flex:1 1 12rem; min-width:0; padding:8px; resize:vertical; }
-  button, select, textarea { font:inherit; }
-  button { min-height:32px; }
-  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
-  .hint { flex-basis:100%; }
-  [hidden] { display:none !important; }
-  @media(max-width:600px) { .layout { grid-template-columns:minmax(0,1fr); } aside { border-inline-end:0; border-bottom:1px solid var(--line); } .message { max-width:90%; } }
+  body { margin:0; height:100dvh; display:flex; flex-direction:column; color:var(--ink); background:var(--surface);
+         font:14px/1.5 "Segoe UI",system-ui,sans-serif; }
+  .toolbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line); background:var(--panel2); }
+  .toolbar strong { margin-right:6px; }
+  .toolbar button { font:inherit; padding:6px 10px; border-radius:8px; border:1px solid var(--line); background:var(--surface); color:inherit; cursor:pointer; }
+  .toolbar button[aria-pressed="true"] { border-color:var(--accent); color:var(--accent); }
+  .stage { flex:1; min-height:0; display:flex; justify-content:center; padding:12px; overflow:auto; }
+  .frame { width:var(--frame,960px); max-width:100%; min-height:0; display:flex; flex-direction:column;
+           border:1px solid var(--line); border-radius:12px; overflow:hidden; background:var(--surface); }
+  .app { flex:1; min-height:0; display:grid; grid-template-columns:240px minmax(0,1fr); }
+  @media (max-width:720px) { .app { grid-template-columns:1fr; } .side { display:none; } }
+  .side { background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; }
+  .brand { padding:12px 16px; font-weight:600; }
+  .nav { display:flex; flex-direction:column; gap:2px; padding:0 8px 8px; }
+  .nav a { display:flex; justify-content:space-between; padding:8px 12px; border-radius:8px; color:inherit; text-decoration:none; }
+  .nav a[aria-current="page"] { background:var(--surface); font-weight:600; }
+  .badge { background:var(--accent); color:#fff; border-radius:10px; padding:0 6px; font-size:12px; }
+  .me { margin-top:auto; display:flex; gap:8px; align-items:center; padding:12px 16px; border-top:1px solid var(--line); }
+  .avatar { width:32px; height:32px; border-radius:50%; background:var(--accent-soft); color:var(--accent);
+            display:grid; place-items:center; font-size:12px; font-weight:600; flex:none; }
+  .list { min-width:0; min-height:0; display:flex; flex-direction:column; border-right:1px solid var(--line); }
+  .list-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:12px 14px; border-bottom:1px solid var(--line); }
+  .list-body { overflow:auto; }
+  .item { display:flex; gap:10px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line2); }
+  .item[aria-current="true"] { background:var(--panel); }
+  .item-main { min-width:0; flex:1; }
+  .item-title { display:flex; gap:6px; align-items:center; }
+  .ellipsis { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .muted { color:var(--muted); font-size:12px; }
+  .tag { border:1px solid var(--line); border-radius:10px; padding:0 6px; font-size:11px; color:var(--muted); }
+  .chat { min-width:0; min-height:0; display:flex; flex-direction:column; }
+  .chat-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:12px 14px; border-bottom:1px solid var(--line); }
+  .messages { flex:1; min-height:0; overflow:auto; padding:12px 16px; display:flex; flex-direction:column; gap:8px; }
+  .divider { align-self:center; color:var(--muted); font-size:12px; background:var(--panel); padding:1px 8px; border-radius:10px; }
+  .bubble-wrap { display:flex; flex-direction:column; max-width:min(78%,34rem); }
+  .bubble-wrap.own { align-self:flex-end; align-items:flex-end; }
+  .bubble { padding:8px 12px; border-radius:12px; background:var(--panel); white-space:pre-wrap; overflow-wrap:anywhere; }
+  .bubble.own { background:var(--accent-soft); }
+  .meta { display:flex; gap:6px; font-size:11px; color:var(--muted); }
+  .meta .fail { color:var(--danger); }
+  .banner { display:flex; justify-content:space-between; gap:8px; padding:8px 14px; background:var(--panel); border-bottom:1px solid var(--line); font-size:12px; }
+  .composer { border-top:1px solid var(--line); padding:10px 12px; display:flex; flex-direction:column; gap:6px; }
+  .composer-row { display:flex; gap:8px; }
+  .input { flex:1; min-height:56px; border:1px solid var(--line); border-radius:8px; padding:8px; background:var(--surface); color:inherit; font:inherit; }
+  .send { border:none; border-radius:8px; padding:0 16px; background:var(--accent); color:#fff; font:inherit; }
+  .send[disabled] { opacity:.5; }
+  .state { padding:24px 16px; text-align:center; color:var(--muted); }
+  .wizard { padding:24px; max-width:420px; margin:0 auto; display:flex; flex-direction:column; gap:14px; }
+  .wizard .steps { display:flex; gap:6px; align-items:center; }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--line); }
+  .dot.on { background:var(--accent); }
+  .field { display:flex; flex-direction:column; gap:4px; }
+  .field label { font-size:12px; }
+  .field .box { border:1px solid var(--line); border-radius:6px; padding:8px; background:var(--surface); color:var(--muted); }
+  .row-buttons { display:flex; gap:8px; }
+  .row-buttons > * { flex:1; text-align:center; padding:8px; border-radius:8px; border:1px solid var(--line); background:var(--surface); color:inherit; font:inherit; }
+  .primary { background:var(--accent) !important; color:#fff !important; border-color:var(--accent) !important; }
+  .hint { font-size:12px; color:var(--muted); }
 </style>
 </head>
 <body>
-<section class="controls" aria-label="原型预览选项">
-  <strong>聊天布局原型</strong>
-  <label>预览状态 <select id="state"><option value="ready">正常</option><option value="loading">加载</option><option value="empty">空会话</option><option value="history-error">历史加载失败</option><option value="failed">发送失败</option><option value="offline">断线</option><option value="removed">非好友</option></select></label>
-  <button id="theme" type="button" aria-pressed="false">深色主题</button>
-</section>
-<div class="layout">
-  <aside aria-label="会话列表">
-    <header><h2>消息</h2><button id="connection" type="button" hidden>已断开，点击重连</button></header>
-    <div class="row" aria-current="true"><strong>alice-dev</strong><p><small>我已经看过接口契约了。</small></p></div>
-  </aside>
-  <main aria-label="私聊">
-    <header><div><h1>alice-dev</h1><small id="presence">Alice · 在线</small></div></header>
-    <section class="history" aria-label="消息历史">
-      <div><p id="history-state" role="status" hidden></p><button id="retry-history" type="button" hidden>重新加载历史</button></div>
-      <div class="date" data-message>2026 年 12 月 5 日</div>
-      <article class="message" data-message><p class="bubble">我已经看过接口契约了。这个长文本用于检查窄屏自动换行：packages/closechat/abcdefghijklmnopqrstuvwxyz0123456789</p><div class="metadata"><time datetime="2026-12-05T21:04:00+08:00">21:04</time></div></article>
-      <article class="message out" data-message><p class="bubble">好的，我会把失败用例一起补齐。</p><div class="metadata"><time datetime="2026-12-05T21:05:00+08:00">21:05</time><small id="delivery">已发送</small><button id="retry" type="button" hidden>重试</button></div></article>
-    </section>
-    <footer><textarea id="draft" aria-label="消息草稿" rows="2" placeholder="输入消息"></textarea><button type="button" disabled>发送</button><small class="hint" id="hint">原型仅预览输入区。</small></footer>
-  </main>
+<div class="toolbar" role="toolbar" aria-label="原型状态切换">
+  <strong>视图</strong>
+  <button data-view="chat" aria-pressed="true">聊天</button>
+  <button data-view="friends" aria-pressed="false">好友</button>
+  <button data-view="welcome" aria-pressed="false">资料引导</button>
+  <span aria-hidden="true">|</span>
+  <strong>状态</strong>
+  <button data-state="default" aria-pressed="true">默认</button>
+  <button data-state="empty" aria-pressed="false">空</button>
+  <button data-state="loading" aria-pressed="false">加载</button>
+  <button data-state="error" aria-pressed="false">失败</button>
+  <button data-state="offline" aria-pressed="false">断线</button>
+  <button data-state="nonfriend" aria-pressed="false">非好友</button>
+  <button data-state="long" aria-pressed="false">长文本</button>
+  <span aria-hidden="true">|</span>
+  <strong>宽度</strong>
+  <button data-width="320" aria-pressed="false">320</button>
+  <button data-width="600" aria-pressed="false">600</button>
+  <button data-width="960" aria-pressed="true">960</button>
+  <span aria-hidden="true">|</span>
+  <button id="theme" aria-pressed="false">深色</button>
 </div>
+
+<div class="stage">
+  <div class="frame" id="frame">
+    <div class="app">
+      <aside class="side">
+        <div class="brand">CloseChat</div>
+        <nav class="nav" aria-label="主导航">
+          <a href="#" aria-current="page"><span>消息</span><span class="badge" id="unread">3</span></a>
+          <a href="#"><span>好友</span><span class="badge" id="requests">1</span></a>
+          <a href="#"><span>设置</span></a>
+        </nav>
+        <div class="me"><span class="avatar">O</span><div class="item-main"><div class="ellipsis">octocat</div><div class="muted">Octo Cat</div></div><button class="tag">退出</button></div>
+      </aside>
+      <section id="pane"></section>
+    </div>
+  </div>
+</div>
+
 <script>
-  const byId = (id) => document.getElementById(id);
-  const state = byId('state');
-  const theme = byId('theme');
-  const hints = { loading:'正在加载历史…', empty:'发条消息开始聊天', 'history-error':'历史加载失败' };
+  const frame = document.getElementById('frame');
+  const pane = document.getElementById('pane');
+  const state = { view: 'chat', variant: 'default', width: '960', theme: 'light' };
+
+  const conversations = [
+    { name: 'lin-ux', nick: 'Lin', time: '09:41', summary: '我：晚点把接口文档补上', unread: 0, current: true, presence: '在线' },
+    { name: 'architect', nick: 'Arch', time: '昨天', summary: '设计评审通过了', unread: 2, presence: '离线' },
+    { name: 'devops-cat', nick: '', time: '11-28', summary: '非好友，历史保留', unread: 1, nonfriend: true, presence: '未知' },
+  ];
+
+  function messageRow(kind, text, time, status) {
+    const own = kind === 'own';
+    const meta = own
+      ? '<div class="meta"><span>' + time + '</span>' + (status === 'sending' ? '<span>发送中</span>' : '')
+        + (status === 'failed' ? '<span class="fail">发送失败，点击重试</span>' : '') + '</div>'
+      : '<div class="meta"><span>' + time + '</span></div>';
+    return '<div class="bubble-wrap' + (own ? ' own' : '') + '"><div class="bubble' + (own ? ' own' : '') + '">' + text + '</div>' + meta + '</div>';
+  }
+
+  function chatView() {
+    const conversation = conversations[0];
+    const listBody = state.variant === 'empty'
+      ? '<div class="state">暂无消息<br><span class="muted">在好友列表中选择联系人即可开始聊天</span></div>'
+      : state.variant === 'loading'
+        ? '<div class="state">正在加载会话…</div>'
+        : state.variant === 'error'
+          ? '<div class="state">会话列表加载失败<br><button class="tag">重试</button></div>'
+          : conversations.map(c => '<div class="item"' + (c.current ? ' aria-current="true"' : '') + '>'
+            + '<span class="avatar">' + c.name.slice(0, 2).toUpperCase() + '</span>'
+            + '<div class="item-main"><div class="item-title"><span class="ellipsis">' + c.name + '</span>'
+            + (c.nonfriend ? '<span class="tag">非好友</span>' : '') + '</div>'
+            + '<div class="muted ellipsis">' + c.summary + '</div></div>'
+            + '<div class="muted" style="display:flex;flex-direction:column;align-items:flex-end;gap:4px"><span>' + c.time + '</span>'
+            + (c.unread ? '<span class="badge">' + c.unread + '</span>' : '') + '</div></div>').join('');
+
+    const head = '<div class="list-head"><strong>消息</strong>'
+      + (state.variant === 'offline' ? '<button class="tag">已断开，点击重连</button>'
+        : state.variant === 'loading' ? '<span class="muted">连接中</span>' : '') + '</div>';
+
+    const long = '这是一条用于验证窄屏换行与气泡宽度的长文本，包含 English words and a very-long-unbreakable-token-'
+      + 'abcdefghijklmnopqrstuvwxyz0123456789 以及中英文混排。';
+
+    const messages = state.variant === 'empty'
+      ? '<div class="state">发条消息开始聊天</div>'
+      : state.variant === 'loading'
+        ? '<div class="state">正在加载历史…</div>'
+        : state.variant === 'error'
+          ? '<div class="state">历史消息加载失败<br><button class="tag">重试</button></div>'
+          : '<div class="divider">今天</div>'
+            + messageRow('peer', '密钥握手完成了吗？', '09:38')
+            + messageRow('own', '完成了，浏览器和 Node 用的是同一组向量。', '09:39', 'sent')
+            + messageRow('peer', state.variant === 'long' ? long : '那就把重连补偿也一起测掉。', '09:40')
+            + messageRow('own', '正在发…', '09:41', 'sending')
+            + (state.variant === 'failed-message' ? messageRow('own', '这条没有确认', '09:42', 'failed') : '');
+
+    const nonfriend = state.variant === 'nonfriend'
+      ? '<div class="banner"><span>你们已不是好友，历史消息仍然保留。</span><button class="tag">重新添加</button></div>' : '';
+
+    const reason = state.variant === 'offline' ? '连接中，暂不能发送'
+      : state.variant === 'nonfriend' ? '已删除好友，无法发送消息' : '';
+
+    return '<div class="list">' + head + '<div class="list-body">' + listBody + '</div></div>'
+      + '<div class="chat"><div class="chat-head"><strong>' + conversation.name + '</strong><span class="muted">'
+      + (state.variant === 'nonfriend' ? '非好友' : state.variant === 'offline' ? '未知' : '在线') + '</span></div>'
+      + nonfriend
+      + '<div class="messages">' + messages + '</div>'
+      + '<div class="composer">' + (reason ? '<span class="hint">' + reason + '</span>' : '')
+      + '<div class="composer-row"><textarea class="input" placeholder="输入消息"></textarea>'
+      + '<button class="send" ' + (reason ? 'disabled' : '') + '>发送</button></div></div></div>';
+  }
+
+  function friendsView() {
+    const friends = state.variant === 'empty' ? [] : [
+      { name: 'lin-ux', nick: 'Lin', presence: '在线' },
+      { name: 'architect', nick: 'Arch', presence: '离线' },
+      { name: 'devops-cat', nick: '', presence: '未知' },
+    ];
+    const body = state.variant === 'loading' ? '<div class="state">正在加载好友…</div>'
+      : state.variant === 'error' ? '<div class="state">好友列表加载失败<br><button class="tag">重试</button></div>'
+        : friends.length === 0 ? '<div class="state">暂无好友<br><span class="muted">使用精确用户名搜索并发送好友请求</span></div>'
+          : '<div class="item" style="background:var(--panel)"><span class="avatar">RQ</span>'
+            + '<div class="item-main"><div>requester</div><div class="muted">今天 请求添加你为好友</div></div>'
+            + '<button class="tag">接受</button><button class="tag">拒绝</button></div>'
+            + friends.map(f => '<div class="item"><span class="avatar">' + f.name.slice(0, 2).toUpperCase() + '</span>'
+              + '<div class="item-main"><div class="item-title"><span>' + f.name + '</span>'
+              + (f.nick ? '<span class="muted">' + f.nick + '</span>' : '') + '</div>'
+              + '<div class="muted">' + f.presence + '</div></div>'
+              + '<button class="tag">发消息</button><button class="tag">更多</button></div>').join('');
+    return '<div style="grid-column:1/-1;display:flex;flex-direction:column;min-height:0">'
+      + '<div class="list-head"><strong>好友</strong><span>'
+      + '<button class="tag">1 个待处理</button> <button class="tag">添加好友</button></span></div>'
+      + '<div class="list-body">' + body + '</div></div>';
+  }
+
+  function welcomeView() {
+    return '<div class="wizard" style="grid-column:1/-1">'
+      + '<div class="steps"><span class="dot on"></span><span class="dot on"></span><span class="dot"></span>'
+      + '<span class="muted">第 2 步，共 3 步</span></div>'
+      + '<h2 style="margin:0">完善你的资料</h2>'
+      + '<p class="hint">用户名是公开身份且不可更改；下面的内容随时可以在设置里修改。</p>'
+      + '<div class="field"><label>昵称</label><div class="box">Octo Cat</div></div>'
+      + '<div class="field"><label>简介</label><div class="box">在自部署的加密私聊里写字</div></div>'
+      + '<div class="field"><label>头像</label><div class="box">PNG / JPEG / WebP，服务端重新编码后存为 base64</div></div>'
+      + '<div class="hint">主页只展示身份与社交元信息；消息、会话、设备与密钥材料永远不会出现在这里。</div>'
+      + '<div class="row-buttons"><button>上一步</button><button class="primary">完成并进入聊天</button></div>'
+      + '<button class="tag" style="align-self:center">稍后再说，先进入聊天</button>'
+      + '</div>';
+  }
+
   function render() {
-    const value = state.value;
-    const historyHint = hints[value];
-    byId('history-state').hidden = !historyHint;
-    byId('history-state').textContent = historyHint || '';
-    byId('retry-history').hidden = value !== 'history-error';
-    for (const element of document.querySelectorAll('[data-message]')) element.hidden = Boolean(historyHint);
-    byId('connection').hidden = value !== 'offline';
-    byId('presence').textContent = value === 'removed' ? 'Alice · 非好友' : value === 'offline' ? 'Alice · 状态未知' : 'Alice · 在线';
-    byId('delivery').textContent = value === 'failed' ? '发送失败' : '已发送';
-    byId('retry').hidden = value !== 'failed';
-    byId('draft').disabled = value === 'removed';
-    byId('hint').textContent = value === 'removed' ? '已删除好友，重新添加后可以发送。' : value === 'offline' ? '连接已断开，草稿保留。' : '原型仅预览输入区。';
+    pane.innerHTML = state.view === 'friends' ? friendsView() : state.view === 'welcome' ? welcomeView() : chatView();
+    document.getElementById('unread').textContent = state.variant === 'empty' ? '0' : '3';
+    document.getElementById('requests').textContent = state.variant === 'empty' ? '0' : '1';
+    frame.style.setProperty('--frame', state.width + 'px');
+    document.documentElement.dataset.theme = state.theme;
   }
-  state.addEventListener('change', render);
-  for (const id of ['retry','retry-history','connection']) {
-    byId(id).addEventListener('click', () => { state.value = 'ready'; render(); state.focus(); });
-  }
-  theme.addEventListener('click', () => {
-    const isDark = document.documentElement.dataset.theme !== 'dark';
-    document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
-    theme.setAttribute('aria-pressed', String(isDark));
-    theme.textContent = isDark ? '浅色主题' : '深色主题';
+
+  document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => {
+    state.view = button.dataset.view; sync(button, '[data-view]'); render();
+  }));
+  document.querySelectorAll('[data-state]').forEach(button => button.addEventListener('click', () => {
+    state.variant = button.dataset.state; sync(button, '[data-state]'); render();
+  }));
+  document.querySelectorAll('[data-width]').forEach(button => button.addEventListener('click', () => {
+    state.width = button.dataset.width; sync(button, '[data-width]'); render();
+  }));
+  document.getElementById('theme').addEventListener('click', event => {
+    state.theme = state.theme === 'light' ? 'dark' : 'light';
+    event.currentTarget.setAttribute('aria-pressed', String(state.theme === 'dark'));
+    event.currentTarget.textContent = state.theme === 'dark' ? '浅色' : '深色';
+    render();
   });
+  function sync(active, selector) {
+    document.querySelectorAll(selector).forEach(button => button.setAttribute('aria-pressed', String(button === active)));
+  }
   render();
 </script>
 </body>

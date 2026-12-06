@@ -1,0 +1,9 @@
+:root { font-synthesis: none; }
+html, body, #root { height: 100%; margin: 0; }
+body { font-family: "Segoe UI", system-ui, -apple-system, sans-serif; }
+*, *::before, *::after { box-sizing: border-box; }
+html[data-theme="dark"] { background: #1b1a19; }
+html[data-theme="light"] { background: #f5f5f5; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}

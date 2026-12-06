@@ -2,5 +2,27 @@
   "name": "@closechat/frontend",
   "version": "0.0.0",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "scripts": {
+    "build": "vite build && vite build --config vite.admin.config.ts",
+    "build:chat": "vite build",
+    "build:admin": "vite build --config vite.admin.config.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@closechat/shared": "workspace:*",
+    "@fluentui/react-components": "^9.68.0",
+    "@fluentui/react-icons": "2.0.347",
+    "@fluentui/react-motion": "9.16.6",
+    "@fluentui/react-positioning": "9.23.5",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.8.0",
+    "vite": "^6.0.0"
+  }
 }

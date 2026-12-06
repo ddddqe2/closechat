@@ -1,0 +1,28 @@
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import { fileURLToPath } from 'node:url';
+
+// Build-only configuration: in development the API process hosts Vite in middleware mode,
+// so this file never starts a listener and needs no proxy or port.
+// Chunks are bucketed by package so no single output crosses the 1 MiB esbuild temp-file
+// threshold, which Windows security software can otherwise lock mid-build.
+function byPackage(id: string): string | undefined {
+  if (!id.includes('node_modules')) return undefined;
+  const match = /node_modules[\\/](?:.pnpm[\\/])?([^\\/]+)/.exec(id);
+  if (!match) return 'vendor';
+  const name = match[1]!.replace(/^@/, '').replace(/[\\/]/g, '-');
+  return name.startsWith('fluentui') ? 'fluentui' : 'vendor';
+}
+
+const root = fileURLToPath(new URL('../..', import.meta.url));
+
+export default defineConfig({
+  envDir: root,
+  plugins: [react()],
+  build: {
+    outDir: 'dist',
+    sourcemap: false,
+    target: 'es2022',
+    rollupOptions: { input: { chat: 'index.html' }, output: { manualChunks: byPackage } },
+  },
+});

@@ -1,0 +1,134 @@
+/*
+ * HTTP client for the administration API. The session is an HttpOnly cookie; every
+ * write carries the admin request marker the server requires for same-origin checks.
+ */
+import { ADMIN_API_BASE, ADMIN_EP, ADMIN_REQUEST_HEADER, type AdminActor } from '@closechat/shared/admin';
+
+export interface AdminUserRow {
+  account_id: string;
+  username: string;
+  nickname: string;
+  status: 'active' | 'suspended' | 'closed';
+  joined_at: number;
+  roles: string[];
+  is_root: boolean;
+}
+
+export interface InvitationRow {
+  invitation_id: string;
+  max_uses: number;
+  used_count: number;
+  expires_at: number | null;
+  revoked_at: number | null;
+  created_at: number;
+  created_by: string;
+}
+
+export interface GrantRow {
+  grant_id: string;
+  account_id: string;
+  username: string;
+  role: string;
+  granted_by: string;
+  granted_at: number;
+  expires_at: number | null;
+}
+
+export interface AuditEvent {
+  event_id: string;
+  request_id: string;
+  actor_id: string | null;
+  actor_username: string | null;
+  action: string;
+  target_type: string;
+  target_id: string | null;
+  outcome: 'success' | 'denied' | 'failure';
+  metadata: Record<string, string>;
+  occurred_at: number;
+}
+
+export class AdminError extends Error {
+  readonly code: string;
+
+  readonly status: number;
+
+  readonly fields: Record<string, string>;
+
+  readonly data: unknown;
+
+  constructor(code: string, status: number, message: string, fields: Record<string, string> = {}, data: unknown = null) {
+    super(message);
+    this.name = 'AdminError';
+    this.code = code;
+    this.status = status;
+    this.fields = fields;
+    this.data = data;
+  }
+}
+
+async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body !== undefined) headers.set('content-type', 'application/json');
+  if (init.method && init.method !== 'GET') headers.set(ADMIN_REQUEST_HEADER, '1');
+  let response: Response;
+  try {
+    response = await fetch(path, { ...init, headers, credentials: 'same-origin' });
+  } catch {
+    throw new AdminError('network', 0, '无法连接管理服务');
+  }
+  if (response.status === 204) return null as T;
+  const payload = await response.json().catch(() => null) as
+    { code?: unknown; message?: unknown; data?: unknown } | null;
+  if (!response.ok) {
+    throw new AdminError(
+      typeof payload?.code === 'string' ? payload.code : 'request_failed',
+      response.status,
+      typeof payload?.message === 'string' ? payload.message : '请求失败',
+      ((payload?.data as { fields?: Record<string, string> } | null)?.fields) ?? {},
+      payload?.data ?? null,
+    );
+  }
+  return (payload?.data ?? null) as T;
+}
+
+const post = <T>(path: string, body: unknown = {}) => call<T>(path, { method: 'POST', body: JSON.stringify(body) });
+
+export const adminApi = {
+  bootstrapState: () => call<{ initialized: boolean; bootstrapAvailable: boolean; rootPresent: boolean; time: number }>(ADMIN_EP.bootstrapState),
+  bootstrap: (input: { token: string; username: string; password: string; mfa_secret: string; mfa_code: string }) =>
+    post<{ account_id: string; username: string; otpauth: string }>(ADMIN_EP.bootstrapRedeem, input),
+  login: (input: { username: string; password: string; totp?: string }) =>
+    call<{ actor: AdminActor; expires_at: number } | { ticket: string }>(ADMIN_EP.login, { method: 'POST', body: JSON.stringify(input) }),
+  enroll: (input: { ticket: string; secret: string; code: string }) =>
+    post<{ actor: AdminActor; expires_at: number }>(ADMIN_EP.mfaEnroll, input),
+  logout: () => post<null>(ADMIN_EP.logout),
+  me: () => call<{ actor: AdminActor; expires_in_ms: number }>(ADMIN_EP.me),
+  reauth: (input: { password: string; totp: string; action: string; target_id: string | null }) =>
+    post<{ token: string; expires_at: number; action: string }>(ADMIN_EP.reauth, input),
+  users: (query: string, limit = 20, offset = 0) =>
+    call<{ users: AdminUserRow[]; total: number }>(ADMIN_EP.users + '?query=' + encodeURIComponent(query) + '&limit=' + limit + '&offset=' + offset),
+  setUserStatus: (accountId: string, status: string, actionToken: string) =>
+    post<null>(ADMIN_EP.userStatus(accountId), { status, action_token: actionToken }),
+  invitations: (limit = 20, offset = 0) =>
+    call<{ invitations: InvitationRow[]; total: number }>(ADMIN_EP.invitations + '?limit=' + limit + '&offset=' + offset),
+  createInvitation: (input: { max_uses: number; lifetime_hours: number; action_token: string }) =>
+    post<{ invitation_id: string; code: string; max_uses: number; expires_at: number }>(ADMIN_EP.invitations, input),
+  revokeInvitation: (invitationId: string, actionToken: string) =>
+    post<null>(ADMIN_EP.invitationRevoke(invitationId), { action_token: actionToken }),
+  grants: (limit = 20, offset = 0) =>
+    call<{ grants: GrantRow[]; total: number; root_account_id: string | null }>(ADMIN_EP.grants + '?limit=' + limit + '&offset=' + offset),
+  createGrant: (input: { username: string; role: string; expires_in_days: number; action_token: string }) =>
+    post<{ grant_id: string }>(ADMIN_EP.grants, input),
+  revokeGrant: (grantId: string, actionToken: string) =>
+    post<null>(ADMIN_EP.grantRevoke(grantId), { action_token: actionToken }),
+  audit: (input: { limit?: number; offset?: number; action?: string }) => {
+    const params = new URLSearchParams({ limit: String(input.limit ?? 30), offset: String(input.offset ?? 0) });
+    if (input.action) params.set('action', input.action);
+    return call<{ events: AuditEvent[]; total: number }>(ADMIN_EP.audit + '?' + params.toString());
+  },
+  auditExportUrl: (sinceHours: number) => ADMIN_EP.auditExport + '?since_hours=' + sinceHours,
+  transferRoot: (input: { target_username: string; confirmation: string; action_token: string }) =>
+    post<null>(ADMIN_EP.rootTransfer, input),
+};
+
+export { ADMIN_API_BASE };

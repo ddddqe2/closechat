@@ -1,0 +1,302 @@
+/*
+ * Shared layout and primitives: authentication column, application shell, page header,
+ * state views, confirmation dialog and presence indicator. Every page composes these
+ * instead of defining one-off chrome, so width, spacing and theme stay consistent.
+ */
+import { AppDialog, AppMenu } from './surface-motion.tsx';
+import { useState, type ComponentProps, type ReactNode } from 'react';
+import type { AvatarSize } from '@fluentui/react-components';
+import {
+  Avatar, Badge, Button, Input, DialogActions, DialogBody, DialogContent, DialogSurface, DialogTitle,
+  MenuItemRadio, MenuList, MenuPopover, MenuTrigger, Spinner, Text, Title2, makeStyles, mergeClasses, tokens,
+} from '@fluentui/react-components';
+import { EyeRegular, EyeOffRegular, WeatherMoonRegular, WeatherSunnyRegular, ChatRegular, PeopleRegular, SettingsRegular, SignOutRegular } from '@fluentui/react-icons';
+import { useThemeMode, type ThemeMode } from './theme.tsx';
+import { Link } from './router.tsx';
+import { initials } from './format.ts';
+
+const useAuthStyles = makeStyles({
+  root: {
+    minHeight: '100vh', display: 'flex', flexDirection: 'column',
+    backgroundColor: tokens.colorNeutralBackground3,
+  },
+  topActions: { position: 'fixed', top: '12px', right: '12px', zIndex: 10 },
+  center: { flexGrow: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '64px 16px 48px' },
+  column: { width: '100%', maxWidth: '400px', display: 'flex', flexDirection: 'column', gap: '24px' },
+  header: { display: 'flex', flexDirection: 'column', gap: '6px' },
+  subtitle: { color: tokens.colorNeutralForeground3 },
+  body: {
+    display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0,
+    '& form': { display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0 },
+  },
+  footer: {
+    display: 'flex', gap: '8px',
+    '& > *': { flexGrow: 1, flexBasis: 0, minWidth: 0, whiteSpace: 'nowrap' },
+  },
+  notice: { color: tokens.colorNeutralForeground2 },
+});
+
+/** 400px single column, no card and no shadow, theme switch pinned to the viewport corner. */
+export function AuthLayout({ title, subtitle, children, footer }: {
+  title: string; subtitle?: string; children: ReactNode; footer?: ReactNode;
+}) {
+  const styles = useAuthStyles();
+  return (
+    <div className={styles.root}>
+      <div className={styles.topActions}><ThemeToggle /></div>
+      <div className={styles.center}>
+        <div className={styles.column}>
+          <div className={styles.header}>
+            <Title2>{title}</Title2>
+            {subtitle ? <Text className={styles.subtitle}>{subtitle}</Text> : null}
+          </div>
+          <div className={styles.body}>{children}</div>
+          {footer ? <div className={styles.footer}>{footer}</div> : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function AuthSecondaryButton({ children, onClick }: { children: ReactNode; onClick: () => void }) {
+  return <Button appearance="secondary" onClick={onClick} style={{ whiteSpace: 'nowrap' }}>{children}</Button>;
+}
+
+const themeOptions: Array<{ value: ThemeMode; label: string }> = [
+  { value: 'light', label: '浅色' },
+  { value: 'dark', label: '深色' },
+  { value: 'system', label: '跟随系统' },
+];
+
+export function ThemeToggle() {
+  const { mode, isDark, setMode } = useThemeMode();
+  const current = themeOptions.find(option => option.value === mode)?.label ?? '跟随系统';
+  return (
+    <AppMenu
+      checkedValues={{ theme: [mode] }}
+      onCheckedValueChange={(_, data) => {
+        const next = themeOptions.find(option => option.value === data.checkedItems[0]);
+        if (next) setMode(next.value);
+      }}
+    >
+      <MenuTrigger disableButtonEnhancement>
+        <Button type="button" appearance="subtle" icon={isDark ? <WeatherMoonRegular /> : <WeatherSunnyRegular />} aria-label="切换主题" title={'主题：' + current} />
+      </MenuTrigger>
+      <MenuPopover>
+        <MenuList>
+          {themeOptions.map(option => (
+            <MenuItemRadio key={option.value} name="theme" value={option.value}>{option.label}</MenuItemRadio>
+          ))}
+        </MenuList>
+      </MenuPopover>
+    </AppMenu>
+  );
+}
+
+export function AvatarView({ name, src, size = 36 }: { name: string; src?: string | null; size?: number }) {
+  const pixel = String(size) as unknown as AvatarSize;
+  if (src) return <Avatar name={name} image={{ src }} size={pixel} />;
+  return <Avatar name={name} initials={initials(name)} size={pixel} color="colorful" />;
+}
+
+export type Presence = 'online' | 'offline' | 'unknown';
+
+export function PresenceBadge({ presence }: { presence: Presence }) {
+  const label = presence === 'online' ? '在线' : presence === 'offline' ? '离线' : '未知';
+  return (
+    <Text size={200} style={{ color: presence === 'online' ? tokens.colorPaletteGreenForeground1 : tokens.colorNeutralForeground3 }}>
+      {label}
+    </Text>
+  );
+}
+
+export function LoadingState({ label }: { label: string }) {
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '16px', color: tokens.colorNeutralForeground3 }}>
+      <Spinner size="tiny" /><Text size={300}>{label}</Text>
+    </div>
+  );
+}
+
+export function EmptyState({ title, description }: { title: string; description?: string }) {
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', padding: '24px 16px', alignItems: 'center', textAlign: 'center' }}>
+      <Text weight="semibold">{title}</Text>
+      {description ? <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>{description}</Text> : null}
+    </div>
+  );
+}
+
+export function ErrorState({ message, onRetry }: { message: string; onRetry?: () => void }) {
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '16px', alignItems: 'flex-start' }}>
+      <Text size={300} role="alert" style={{ color: tokens.colorPaletteRedForeground1 }}>{message}</Text>
+      {onRetry ? <Button size="small" appearance="secondary" onClick={onRetry}>重试</Button> : null}
+    </div>
+  );
+}
+
+export interface ConfirmOptions {
+  title: string;
+  message: ReactNode;
+  confirmLabel?: string;
+  danger?: boolean;
+  busy?: boolean;
+}
+
+export function ConfirmDialog({ open, options, onConfirm, onCancel }: {
+  open: boolean; options: ConfirmOptions; onConfirm: () => void; onCancel: () => void;
+}) {
+  return (
+    <AppDialog open={open} onOpenChange={(_, data) => { if (!data.open) onCancel(); }}>
+      <DialogSurface>
+        <DialogBody>
+          <DialogTitle>{options.title}</DialogTitle>
+          <DialogContent>{options.message}</DialogContent>
+          <DialogActions>
+            <Button appearance="secondary" onClick={onCancel} disabled={options.busy ?? false}>取消</Button>
+            <Button
+              appearance="primary"
+              onClick={onConfirm}
+              disabled={options.busy ?? false}
+              icon={options.busy ? <Spinner size="tiny" /> : null}
+              style={options.danger ? { backgroundColor: tokens.colorPaletteRedBackground3 } : {}}
+            >
+              {options.confirmLabel ?? '确认'}
+            </Button>
+          </DialogActions>
+        </DialogBody>
+      </DialogSurface>
+    </AppDialog>
+  );
+}
+
+const useShellStyles = makeStyles({
+  root: {
+    display: 'grid', gridTemplateColumns: '260px minmax(0, 1fr)', height: '100vh',
+    backgroundColor: tokens.colorNeutralBackground1, color: tokens.colorNeutralForeground1,
+    '@media (max-width: 720px)': { gridTemplateColumns: '1fr', gridTemplateRows: 'auto minmax(0, 1fr)' },
+  },
+  sidebar: {
+    display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0,
+    borderRight: '1px solid ' + tokens.colorNeutralStroke2, backgroundColor: tokens.colorNeutralBackground2,
+    '@media (max-width: 720px)': { borderRight: 'none', borderBottom: '1px solid ' + tokens.colorNeutralStroke2 },
+  },
+  brand: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', padding: '12px 16px' },
+  nav: { display: 'flex', flexDirection: 'column', gap: '2px', padding: '0 8px 8px' },
+  navItem: {
+    display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px',
+    minHeight: '36px', padding: '0 12px', borderRadius: tokens.borderRadiusMedium,
+    color: tokens.colorNeutralForeground1, textDecoration: 'none', fontSize: tokens.fontSizeBase300,
+    ':hover': { backgroundColor: tokens.colorNeutralBackground2Hover },
+  },
+  navItemActive: { backgroundColor: tokens.colorNeutralBackground1Selected, fontWeight: tokens.fontWeightSemibold },
+  navLabel: { display: 'flex', alignItems: 'center', gap: '8px' },
+  spacer: { flexGrow: 1 },
+  account: {
+    display: 'flex', alignItems: 'center', gap: '8px', padding: '12px 16px',
+    borderTop: '1px solid ' + tokens.colorNeutralStroke2, minWidth: 0,
+  },
+  accountText: { display: 'flex', flexDirection: 'column', minWidth: 0 },
+  accountName: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  main: { minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' },
+  narrowNav: { '@media (max-width: 720px)': { flexDirection: 'row', padding: '0 8px 8px' } },
+});
+
+export type Section = 'messages' | 'friends' | 'settings';
+
+export function AppShell({ section, unread, pendingRequests, account, onSignOut, children }: {
+  section: Section;
+  unread: number;
+  pendingRequests: number;
+  account: { username: string; nickname: string; avatar: string | null };
+  onSignOut: () => void;
+  children: ReactNode;
+}) {
+  const styles = useShellStyles();
+  const items: Array<{ key: Section; to: string; label: string; icon: ReactNode; badge?: number }> = [
+    { key: 'messages', to: '/messages', label: '消息', icon: <ChatRegular />, badge: unread },
+    { key: 'friends', to: '/friends', label: '好友', icon: <PeopleRegular />, badge: pendingRequests },
+    { key: 'settings', to: '/settings', label: '设置', icon: <SettingsRegular /> },
+  ];
+  return (
+    <div className={styles.root}>
+      <aside className={styles.sidebar}>
+        <div className={styles.brand}>
+          <Text weight="semibold">CloseChat</Text>
+          <ThemeToggle />
+        </div>
+        <nav className={mergeClasses(styles.nav, styles.narrowNav)} aria-label="主导航">
+          {items.map(item => (
+            <Link key={item.key} to={item.to} className={mergeClasses(styles.navItem, section === item.key && styles.navItemActive)}>
+              <span className={styles.navLabel}>
+                {item.icon}
+                <span aria-current={section === item.key ? 'page' : undefined}>{item.label}</span>
+              </span>
+              {item.badge ? <Badge size="small" appearance="filled">{item.badge > 99 ? '99+' : item.badge}</Badge> : null}
+            </Link>
+          ))}
+        </nav>
+        <div className={styles.spacer} />
+        <div className={styles.account}>
+          <AvatarView name={account.nickname || account.username} src={account.avatar} size={32} />
+          <div className={styles.accountText}>
+            <Text className={styles.accountName} weight="semibold">{account.username}</Text>
+            {account.nickname && account.nickname !== account.username
+              ? <Text size={100} className={styles.accountName} style={{ color: tokens.colorNeutralForeground3 }}>{account.nickname}</Text>
+              : null}
+          </div>
+          <Button appearance="secondary" size="small" icon={<SignOutRegular />} onClick={onSignOut}>退出</Button>
+        </div>
+      </aside>
+      <main className={styles.main}>{children}</main>
+    </div>
+  );
+}
+
+export function PageHeader({ title, subtitle, actions }: { title: ReactNode; subtitle?: ReactNode; actions?: ReactNode }) {
+  return (
+    <header style={{
+      display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px',
+      padding: '12px 16px', borderBottom: '1px solid ' + tokens.colorNeutralStroke2, minHeight: '56px',
+    }}>
+      <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0, gap: '2px' }}>
+        <Text weight="semibold" size={400} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{title}</Text>
+        {subtitle ? <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>{subtitle}</Text> : null}
+      </div>
+      {actions ? <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>{actions}</div> : null}
+    </header>
+  );
+}
+
+export function FormError({ message }: { message: string }) {
+  if (!message) return null;
+  return <Text size={200} role="alert" style={{ color: tokens.colorPaletteRedForeground1 }}>{message}</Text>;
+}
+
+
+export function CredentialInput({ value, className, ...props }: Omit<ComponentProps<typeof Input>, 'type' | 'contentAfter'>) {
+  const styles = useCredentialStyles();
+  const [isRevealed, setRevealed] = useState(false);
+  const reveal = Boolean(value) && isRevealed;
+  return (
+    <div className={styles.row} onBlurCapture={event => {
+      if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setRevealed(false);
+    }}>
+      <Input {...props} {...(value === undefined ? {} : { value })} className={mergeClasses(styles.input, className)}
+        type={reveal ? 'text' : 'password'}
+        contentAfter={Boolean(value) ? (
+          <Button type="button" appearance="transparent" size="small"
+            icon={reveal ? <EyeOffRegular /> : <EyeRegular />}
+            aria-label={reveal ? '隐藏口令' : '显示口令'} aria-pressed={reveal}
+            onClick={() => setRevealed(previous => !previous)} />
+        ) : null} />
+    </div>
+  );
+}
+
+const useCredentialStyles = makeStyles({
+  input: { width: '100%', minWidth: 0, '& input::-ms-reveal': { display: 'none' } },
+  row: { display: 'flex', width: '100%', minWidth: 0 },
+});
+
