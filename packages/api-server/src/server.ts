@@ -158,7 +158,12 @@ async function main(): Promise<void> {
     log('redis', '← 连接正常', { address: new URL(readRequiredEnv('CLOSECHAT_REDIS_URL')).host });
     if (stopping) return;
     await once(ingress.listen(listenPort, host), 'listening');
-    log('boot', '聊天 ↑', { address: hostForUrl(host) + ':' + listenPort, pid: process.pid, page: serveBuilt ? 'built' : 'dev', api: API_BASE_PATH, ws: wsPath });
+    log('boot', '聊天 ↑', {
+      address: hostForUrl(host) + ':' + listenPort, pid: process.pid,
+      page: serveBuilt ? 'built' : 'dev', api: API_BASE_PATH, ws: wsPath,
+      fingerprint: handshake.fingerprintHex(),
+      ...(development ? {} : { public: origin }),
+    });
 
   } catch (error) {
     await stop();

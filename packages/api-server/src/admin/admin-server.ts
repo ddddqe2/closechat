@@ -120,7 +120,11 @@ async function main(): Promise<void> {
     });
   }
   await once(server.listen(listenPort, host), 'listening');
-  log('boot', '管理 ↑', { address: hostForUrl(host) + ':' + listenPort, pid: process.pid, path: adminPath, page: serveBuilt ? 'built' : 'dev' });
+  log('boot', '管理 ↑', {
+    address: hostForUrl(host) + ':' + listenPort, pid: process.pid, path: adminPath,
+    page: serveBuilt ? 'built' : 'dev',
+    ...(development || !adminOrigin ? {} : { public: adminOrigin }),
+  });
 
 
   const drainTimer = setInterval(() => { void service.drainAudit(); }, 5000);
