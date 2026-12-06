@@ -37,6 +37,8 @@ test('schema source is replayable and supports registration transactions', { ski
     host: url.hostname, port: Number(url.port || 3306), user: decodeURIComponent(url.username),
     password: decodeURIComponent(url.password), database: url.pathname.slice(1), connectionLimit: 8,
     waitForConnections: true, queueLimit: 16, multipleStatements: false, timezone: 'Z',
+    // 夹具固定在回环上，MySQL 8 的 caching_sha2_password 需要取公钥才能完成无 TLS 认证。
+    allowPublicKeyRetrieval: true,
   }));
   const redisAddress = process.env.CLOSECHAT_TEST_REDIS_URL!;
   if (!/^redis:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/15$/.test(redisAddress)) throw new Error('Redis fixture must use loopback database 15');

@@ -75,11 +75,16 @@ export function resolveDatabaseTargets(env: Environment, operator = false, roles
 export function mysqlPool(target: DatabaseTarget, limit = 16): Pool {
   if (target.client !== 'mysql') throw new Error('此运行时仓储需要 MySQL');
   const { host, port, name, user, password, ca } = target;
+  const verifiesTls = Boolean(ca) && target.tls === 'required';
   return createPool({
     host, port, database: name, user, password, timezone: 'Z', charset: 'utf8mb4',
     waitForConnections: true, connectionLimit: limit, queueLimit: 64, connectTimeout: 3000,
     enableKeepAlive: true, multipleStatements: false,
-    ...(ca && target.tls === 'required' ? { ssl: { ca: readFileSync(ca, 'utf8'), rejectUnauthorized: true, verifyIdentity: true, minVersion: 'TLSv1.2' as const } } : {}),
+    // MySQL 8 默认走 caching_sha2_password：没有 TLS 时客户端要取服务器公钥才能完成认证。
+    // 只在明确不验证 TLS 的连接上放开，且这条路径本身已被限制在回环或私有网段。
+    ...(verifiesTls && ca
+      ? { ssl: { ca: readFileSync(ca, 'utf8'), rejectUnauthorized: true, verifyIdentity: true, minVersion: 'TLSv1.2' as const } }
+      : { allowPublicKeyRetrieval: true }),
   });
 }
 
