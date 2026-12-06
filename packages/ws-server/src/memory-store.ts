@@ -96,7 +96,8 @@ export class MemoryStore implements MessageStore {
     const filtered = all.filter(message =>
       (query.afterSeq === undefined || message.seq > query.afterSeq)
       && (query.beforeSeq === undefined || message.seq < query.beforeSeq));
-    if (query.order === 'descending') return filtered.slice(-query.limit).reverse();
+    // Same shape as the SQL adapter: a backward page is the last N rows, returned oldest-first.
+    if (query.order === 'descending') return filtered.slice(-query.limit);
     return filtered.slice(0, query.limit);
   }
 

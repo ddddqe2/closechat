@@ -18,7 +18,8 @@ export const EP = {
   profile: {
     self: API_BASE_PATH + '/me/profile',
     lookup: API_BASE_PATH + '/profiles/lookup',
-    byUsername: (username: string) => API_BASE_PATH + '/profiles/' + encodeURIComponent(username),
+    names: API_BASE_PATH + '/profiles/by-name',
+    byUsername: (username: string) => API_BASE_PATH + '/profiles/by-name/' + encodeURIComponent(username),
   },
   friends: {
     list: API_BASE_PATH + '/friends',

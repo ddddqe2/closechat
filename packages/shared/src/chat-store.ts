@@ -42,6 +42,26 @@ export interface HistoryQuery {
   order: 'ascending' | 'descending';
 }
 
+export interface HistoryPageParams { before_seq?: unknown; after_seq?: unknown; limit?: unknown }
+
+const MAX_PAGE = 50;
+
+/**
+ * The first page of a conversation is its newest page, read backwards. Treating "no cursor"
+ * as an ascending query returns the oldest rows instead, which hides every newer message
+ * behind a cursor the UI never had.
+ */
+export function resolveHistoryQuery(params: HistoryPageParams): HistoryQuery {
+  const limit = Number(params.limit);
+  const size = Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, MAX_PAGE) : MAX_PAGE;
+  const before = Number(params.before_seq);
+  const after = Number(params.after_seq);
+  if (Number.isSafeInteger(before) && before >= 0) return { beforeSeq: before, limit: size, order: 'descending' };
+  // A catch-up read is the only ascending case, and it always names its cursor.
+  if (Number.isSafeInteger(after) && after >= 0) return { afterSeq: after, limit: size, order: 'ascending' };
+  return { limit: size, order: 'descending' };
+}
+
 export interface MessageStore {
   participants(conversationId: string): Promise<string[]>;
   devicesOf(accountId: string): Promise<string[]>;

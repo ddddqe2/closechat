@@ -18,7 +18,7 @@ import { createChatIngress } from './http.ts';
 import { ChatSessions } from './session.ts';
 import { MySqlChatStore } from './mysql-store.ts';
 import { DeviceHandshake, loadServerKeys } from './handshake.ts';
-import { handleSocial } from './social.ts';
+import { handleProfileRead, handleSocial, type SocialDeps } from './social.ts';
 import { RedisPresence } from './presence.ts';
 import { createCredentialVerifier } from './registration.ts';
 import { startDevPage } from './dev-page.ts';
@@ -68,12 +68,7 @@ async function main(): Promise<void> {
       },
     },
   });
-  const ingress = createChatIngress({
-    pool: business, registrationLimiter: limiter, sessions, sessionPorts: store,
-    verifyCredentials,
-    ensureDevice: (accountId, deviceId, label) => store.ensureDevice(accountId, deviceId, label),
-    handshake,
-    social: (ctx, claims) => handleSocial(ctx, {
+  const social: SocialDeps = {
       pool: business,
       store,
       lookupLimit: (address, username) => limiter.lookup(address, username),
@@ -89,7 +84,14 @@ async function main(): Promise<void> {
           at: message.created_at,
         })));
       },
-    }, claims),
+    };
+  const ingress = createChatIngress({
+    pool: business, registrationLimiter: limiter, sessions, sessionPorts: store,
+    verifyCredentials,
+    ensureDevice: (accountId, deviceId, label) => store.ensureDevice(accountId, deviceId, label),
+    handshake,
+    social: (ctx, claims) => handleSocial(ctx, social, claims),
+    profileRead: (ctx, viewerId, username) => handleProfileRead(ctx, social, viewerId, username),
     authenticate: async (ctx) => {
       const header = ctx.get('authorization') ?? '';
       const claims = sessions.verifyAccess(header.startsWith('Bearer ') ? header.slice(7) : '');

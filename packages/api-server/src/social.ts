@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { normalizeUsername, parseAvatarDataUrl, projectExactDiscovery, projectProfile, updateProfile, type ProfileRecord } from '@closechat/shared/profile';
 import type { ConversationState, FriendState, Presence, ServerFrame } from '@closechat/shared/protocol';
-import type { HistoryQuery, MessageStore } from '@closechat/shared/chat-store';
+import { resolveHistoryQuery, type HistoryQuery, type MessageStore } from '@closechat/shared/chat-store';
 import { EP } from '@closechat/shared/endpoints';
 
 export interface SocialEvents {
@@ -85,6 +85,48 @@ const sequenceArg = (value: unknown): number | undefined => {
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
 };
+
+async function admitProfileRead(ctx: any, deps: SocialDeps, username: string): Promise<boolean> {
+  try {
+    if (!deps.lookupLimit) throw new Error('missing limiter');
+    const budget = await deps.lookupLimit(ctx.request.ip, username.toLowerCase());
+    if (budget.allowed) return true;
+    ctx.set('retry-after', String(budget.retryAfterSeconds ?? 60));
+    ctx.status = 429;
+    ctx.body = { code: 'rate_limited', message: '访问过于频繁，请稍后再试', data: null, request_id: ctx.state.requestId };
+  } catch {
+    ctx.status = 503;
+    ctx.body = { code: 'admission_unavailable', message: '资料服务暂不可用', data: null, request_id: ctx.state.requestId };
+  }
+  return false;
+}
+
+export async function handleProfileRead(ctx: any, deps: SocialDeps, viewerId: string | null, username: string): Promise<void> {
+  const name = normalizeUsername(username);
+  if (name && !await admitProfileRead(ctx, deps, name)) return;
+  const row = name ? await findByUsername(deps.pool, name) : null;
+  const relation = row && viewerId && viewerId !== row.account_id ? await friendship(deps.pool, viewerId, row.account_id) : 'none';
+  const relationship = !viewerId ? 'guest' : row?.account_id === viewerId ? 'self'
+    : relation === 'accepted' ? 'friend' : relation === 'none' ? 'available' : relation;
+  const viewer = viewerId ? { accountId: viewerId, friendship: relation === 'accepted' ? 'friend' as const : 'available' as const } : null;
+  const profile = row ? profileFromRow(row) : null;
+  const card = ctx.query.view === 'card';
+  const homepage = projectProfile(profile, viewer);
+  // The friend card keeps basic identity visible even when the full homepage is private.
+  const view = card && relationship === 'friend' && profile
+    ? { ...projectProfile({ ...profile, privacy: { ...profile.privacy, profile: 'friends' } }, viewer)!, nickname: profile.nickname }
+    : homepage;
+  if (!view) {
+    ctx.status = 404;
+    ctx.body = { code: 'not_found', message: '资料不可访问', data: null, request_id: ctx.state.requestId };
+    return;
+  }
+  if (view.presence !== undefined && row) {
+    const statuses = await deps.presence([row.account_id]).catch((): Record<string, Presence> => ({}));
+    view.presence = statuses[row.account_id] ?? 'unknown';
+  }
+  ctx.body = { code: 0, message: 'ok', data: { ...view, avatar: view.avatar?.base64 ?? null, relationship, homepageAvailable: Boolean(homepage) } };
+}
 
 export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: string; deviceId: string }): Promise<boolean> {
   const path = ctx.path as string;
@@ -176,34 +218,15 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
     return true;
   }
 
-  if ((path === EP.profile.lookup || path.startsWith('/api/v1/profiles/')) && method === 'GET') {
-    const queryUsername = path === EP.profile.lookup ? String(ctx.query.username ?? '') : decodeURIComponent(path.slice('/api/v1/profiles/'.length));
-    const canonical = normalizeUsername(queryUsername);
-    if (path === EP.profile.lookup && canonical && deps.lookupLimit) {
-      let budget;
-      try { budget = await deps.lookupLimit(ctx.request.ip, canonical); }
-      catch { write(503, 'admission_unavailable', 'Search is temporarily unavailable'); return true; }
-      if (!budget.allowed) {
-        ctx.set('retry-after', String(budget.retryAfterSeconds ?? 60));
-        write(429, 'rate_limited', 'Try again later');
-        return true;
-      }
-    }
+  if (path === EP.profile.lookup && method === 'GET') {
+    const canonical = normalizeUsername(ctx.query.username);
+    if (canonical && !await admitProfileRead(ctx, deps, canonical)) return true;
     const row = canonical ? await findByUsername(deps.pool, canonical) : null;
-    const actorRows = await deps.pool.execute('SELECT username FROM users WHERE account_id = UUID_TO_BIN(?) LIMIT 1', [claims.sub]);
-    const actor = (actorRows[0] as Array<{ username: string }>)[0];
-    const relation = row && actor ? await friendship(deps.pool, claims.sub, row.account_id) : 'none';
-    if (path === EP.profile.lookup) {
-      const result = projectExactDiscovery(canonical, row ? { ...profileFromRow(row), privacy: profilePrivacy(row) } : null,
-        actor ? { accountId: claims.sub, friendship: relation === 'accepted' ? 'friend' : relation.startsWith('pending') ? 'pending' : 'available' } : null);
-      ctx.body = { code: 0, message: 'ok', data: { result } };
-      return true;
-    }
-    const view = row && actor ? projectProfile(profileFromRow(row), {
+    const relation = row ? await friendship(deps.pool, claims.sub, row.account_id) : 'none';
+    const result = projectExactDiscovery(canonical, row ? profileFromRow(row) : null, {
       accountId: claims.sub, friendship: relation === 'accepted' ? 'friend' : relation.startsWith('pending') ? 'pending' : 'available',
-    }) : null;
-    if (!view) { write(404, 'not_found', 'Profile is unavailable'); return true; }
-    ctx.body = { code: 0, message: 'ok', data: view };
+    });
+    ctx.body = { code: 0, message: 'ok', data: { result: result ? { ...result, avatar: result.avatar?.base64 ?? null } : null } };
     return true;
   }
 
@@ -310,14 +333,10 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
     const conversationId = path.slice((EP.conversations.list + '/').length, path.length - '/messages'.length);
     const state = await deps.store.conversationFor(claims.sub, conversationId);
     if (!state) { write(403, 'not_a_member', 'Conversation is unavailable'); return true; }
-    const limit = pageLimit(ctx.query.limit);
-    const before = sequenceArg(ctx.query.before_seq);
-    const after = sequenceArg(ctx.query.after_seq);
-    const query: HistoryQuery = before !== undefined
-      ? { beforeSeq: before, limit, order: 'descending' }
-      : { ...(after !== undefined ? { afterSeq: after } : {}), limit, order: 'ascending' };
+    const query = resolveHistoryQuery(ctx.query);
     const messages = await deps.history(conversationId, query, claims.deviceId);
-    const hasMore = messages.length === limit;
+    // A descending page comes back oldest-first, so the first row is the next cursor.
+    const hasMore = messages.length === query.limit;
     ctx.body = { code: 0, message: 'ok', data: {
       messages, conversation: (await decorate(deps, claims.sub, [state]))[0],
       has_more: hasMore, next_before: messages.length ? messages[0]!.seq : null,
