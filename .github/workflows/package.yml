@@ -1,0 +1,56 @@
+# 可下载的发布包：三个平台各构建一次并各出一份归档，供手工部署或后续发布复用。
+# 与 ci 分开：测试失败不应影响已经构建成功的归档；归档失败也不该掩盖测试结果。
+name: package
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    name: archive (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+          - os: windows-latest
+            platform: windows
+          - os: macOS-latest
+            platform: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.24.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run package -- --platform ${{ matrix.platform }}
+      - name: 归档含三平台启动入口
+        shell: bash
+        run: |
+          set -e
+          ls -l release
+          for archive in release/*.tar.gz release/*.zip; do
+            [ -f "$archive" ] || continue
+            tar -tf "$archive" > /tmp/listing.txt
+            for entry in start.sh start.command start.cmd admin.sh admin.cmd; do
+              grep -q "/$entry" /tmp/listing.txt || { echo "缺少 $entry"; exit 1; }
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: closechat-${{ matrix.platform }}
+          path: |
+            release/*.tar.gz
+            release/*.zip
+          if-no-files-found: error

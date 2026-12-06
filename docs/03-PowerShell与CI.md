@@ -1,40 +1,176 @@
 # 03 PowerShell 与 CI
 
-## 当前可执行命令
+## 环境
 
-Node 24、已安装的 pnpm 10.x。CI 固定 10.24.0；本地不为匹配 CI 小版本自动下载 pnpm。工作区根目录执行：
+Node 24、pnpm 10.x。工作区根目录：`D:\my213\closechat`。国内网络已在 [.npmrc](../.npmrc) 配镜像与有界重试。
 
 ```powershell
 Set-Location 'D:\my213\closechat'
 pnpm install --frozen-lockfile
-pnpm --filter @closechat/api-server run typecheck
-pnpm run check
-pnpm run check:local
 ```
 
-已有锁定依赖时跳过安装。类型检查和 check 覆盖身份规则、注册事务与凭据校验，check:local 校验本地开发配置。检查不连接服务，不生成编译产物，不输出凭据。check 直接调用 Node，不再嵌套调用 pnpm。项目的 [.npmrc](../.npmrc) 为国内开发默认配置 npm 镜像，依赖下载限制重试与单次请求超时；可用 npm_config_registry 覆盖，CI 使用官方 registry。若终端仍在打印项目脚本标题前停住，用 Get-Command pnpm 确认命令实际来自哪里；Corepack 或终端代理在读取项目配置前的下载行为不受 .npmrc 控制。Redis 地址尚待维护者确认，密钥与审计连接尚未配置。
-
-独立 MySQL 集成命令为 `pnpm run test:integration`。它要求显式提供 `CLOSECHAT_TEST_DATABASE_URL` 与 `CLOSECHAT_TEST_AUDIT_DATABASE_URL`，分别指向 `127.0.0.1` 上一次性的 `closechat_test` 与 `closechat_audit_test`。缺少任一地址即失败，测试不会加载开发环境配置。CI 提供两个临时 MySQL 8.4 实例，覆核重复迁移、保留已有测试邀请码、并发扣减、凭据校验和双库隔离。
-
-## 服务开发与构建命令契约
-
-以下命令在对应包实现、依赖及脚本接入后启用。本轮尚不能启动服务，也未注册空壳脚本。
+## 检查
 
 ```powershell
-pnpm install --frozen-lockfile
-pnpm run dev
-pnpm --filter @closechat/api-server dev
-pnpm --filter @closechat/ws-server dev
-pnpm --filter @closechat/frontend dev
-pnpm --filter @closechat/shared typecheck
-pnpm --filter @closechat/frontend typecheck
-pnpm --filter @closechat/api-server typecheck
-pnpm --filter @closechat/ws-server typecheck
-pnpm run build
+pnpm run check                        # 工作区校验 + 91 项测试（不连数据库）
+pnpm run typecheck                    # api-server + ws-server + frontend
+pnpm --filter @closechat/frontend run build         # 聊天 dist 与管理 dist-admin
 ```
 
-开发端口建议 17880（前端）、17881（API）、17882（WS）、17883（管理），由环境变量控制。根 dev 负责统一调试编排，代理把 API 与 WS 接入同一聊天 origin；各包 dev 供独立调试。管理页面由独立入口服务。生产端口与域名按部署环境配置。不要终止占用端口的其他进程。
+## 开发服务器（一条命令）
 
-## CI 与发布
+```powershell
+pnpm run dev
+```
 
-当前 workflow 安装锁定依赖，执行 API 类型检查、注册事务替身测试、资料测试和迁移静态检查。其余包的类型检查、构建和测试入口随真实实现接入。CI 每包独立 job，shared 构建产物作为其余三个 job 的明确依赖，安装使用 frozen lockfile。集成测试使用隔离 MySQL/Redis 及临时密钥，并覆盖失败与恢复。发布 job 依赖四包验证、集成和安全测试通过，检查 tar 真实内容、依赖边界、安装及启动，禁止包含 .env、密钥、业务数据和审计内容。发布目标为 npm 命令入口及 Linux 可部署 tar，版本与发布由维护者决定。正式一行安装命令在包名确认及空机安装通过后公布。
+两个进程、两个端口，开发态与生产态同一套拓扑：
+
+| 入口 | 地址 | 提供的内容 |
+| --- | --- | --- |
+| 聊天 | <http://127.0.0.1:17880/> | 页面（Vite 同进程内托管，含热更新）、`/api/v1`、`/ws` |
+| 管理 | <http://127.0.0.1:17883/admin/> | 管理页面（同进程热更新）、`/admin/api/v1` |
+
+页面与 API 同源同端口：不存在第二个页面地址，也不存在只有 API、没有 React 404 的"裸端口"。
+Vite 以 middleware 模式挂在对应进程里，热更新走该端口自己的 HTTP 服务器，因此不额外占用任何端口。
+端口由 `.env` 的 `CLOSECHAT_DEV_HTTP_PORT` 与 `CLOSECHAT_DEV_ADMIN_PORT` 决定，
+`scripts/dev.mjs` 启动前回收上次残留的自身实例；端口被其他程序占用会直接报错退出，不会静默换端口。
+
+改前端即热更新（实测聊天 113–116 ms、管理 127–135 ms，且不整页重载）；改 `packages/api-server`、
+`packages/ws-server` 或 `packages/shared` 会重启对应进程（实测约 3.4 s）。一个进程崩溃不影响另一个，
+修好源码后自动恢复；不会因为保存了半句话就把整套开发栈带走。
+
+初始化令牌在 `.local/admin-bootstrap.txt`（每次管理进程启动重新生成并覆盖，60 分钟、一次性）。
+
+接近生产的静态检查用 `pnpm run dev:build`（等价于 `--serve-built`）：先构建，再由同一对端口提供产物。
+`--check` 只做端口回收，`--dry-run` 只打印计划。
+
+### 让内网其他设备访问
+
+默认只在本机访问。绑定 `CLOSECHAT_HOST=0.0.0.0` 后，**Windows 防火墙默认仍会拦掉入站**，
+表现为"只有 127.0.0.1 能开"：端口确实在监听，包进不来。管理员 PowerShell 执行一次：
+
+```powershell
+New-NetFirewallRule -DisplayName "CloseChat" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 17880,17883
+```
+
+验证：在另一台设备打开 `http://<本机 IPv4>:17880/`。本机 `Get-NetIPAddress -AddressFamily IPv4`
+里挑非 169.254 的那个（无线网卡通常形如 192.168.x.x）。
+
+### 开发栈验收
+
+
+`_bin/verify-dev.mjs` 端到端核对上面每一条，失败即"改了看不见"：
+
+```powershell
+node _bin/verify-dev.mjs --with-dev          # 自起开发栈、核对、收栈
+node _bin/verify-dev.mjs --with-dev --full   # 追加"单进程崩溃被隔离、修好即恢复"
+```
+
+已跑通的 14 项：两个监听者身份、两个页面同端口由 Vite 提供（含 HMR 客户端）、`/api/v1` 同端口、
+WS 来源策略（本来源 101、外来来源 403）、聊天页与管理页真实渲染、聊天 HMR（113 ms）与管理 HMR（127 ms，
+均不整页重载且可还原）、后端改动重启（3.4 s）与还原、崩溃被隔离在单进程、修正后页面自动恢复。
+
+## 构建与发布包
+
+CI 在 `.github/workflows/ci.yml`，按包分闸门：`shared`、`api-server`、`ws-server`、`frontend`
+各自做类型检查与专项测试，`frontend` 额外做双入口构建并上传产物，`integration` 带 MySQL 与 Redis 服务跑
+集成测试，`package` 在 ubuntu / windows / macOS 三个 runner 上各出一份归档并校验启动入口。
+
+本地构建：
+
+```powershell
+pnpm run package                        # 当前平台：构建前端 → 组装 → 归档
+pnpm run package -- --platform linux    # 指定平台（linux / macos / windows）
+pnpm run package -- --skip-build        # 复用已构建的前端产物
+```
+
+产物落在 `release/`：
+
+```text
+release/closechat-<版本>-<平台>.tar.gz      linux 与 macos
+release/closechat-<版本>-<平台>.zip         windows
+  ├─ packages/{shared,ws-server,api-server}/src    服务端源码
+  ├─ packages/frontend/dist、dist-admin            已构建页面
+  ├─ pnpm-workspace.yaml、pnpm-lock.yaml、.npmrc
+  ├─ .env.example
+  ├─ start.sh / start.command / start.cmd          聊天入口（三个平台）
+  └─ admin.sh / admin.cmd                          管理端入口
+```
+
+归档内不含 `node_modules`：`argon2` 与 `sharp` 是原生模块，必须按目标平台编译，所以归档按平台分开，
+首次启动脚本会在目标机上安装生产依赖。换平台请用对应归档，不要跨平台搬运。
+
+服务端以 TypeScript 源码随包发布，由 Node 22.18+ 的类型擦除直接运行，因此归档里没有服务端编译产物。
+
+## 生产库与服务器
+
+业务库 `qzx_croom` 在 Ubuntu 生产服务器 `192.168.1.185:7777`，不是测试库。建库、授权、结构同步、
+密钥与服务的完整 bash 步骤见 [07-生产部署（Ubuntu）](07-生产部署（Ubuntu）.md)。工作站请走 SSH 隧道，
+不要把 `TLS=off` 用在公网地址上。
+
+## 常见阻塞与处置
+
+| 现象 | 原因 | 处置 |
+| --- | --- | --- |
+| 远程数据库需要 CLOSECHAT_DB_MYSQL_SSL_CA_FILE | 库在私有网段且未配 CA | 开发环境显式加 `CLOSECHAT_DB_MYSQL_TLS=off`（只允许私有网段）；生产必须配 CA |
+| 缺少数据库配置 CLOSECHAT_KEY_DB_* | 按三库布局解析但只配了业务库 | 要么补齐两套连接，要么设置 `CLOSECHAT_DB_LAYOUT=single` 只用业务库 |
+| 缺少数据库配置 CLOSECHAT_DB_MYSQL_SCHEMA_USER | 旧版本要求独立 schema 账号 | 已改为缺省回退到部署账号；仍报错说明 `.env` 里显式留空且无运行账号 |
+| Access denied ... 'qzx_croom_keys' | 仅出现在三库布局且未授权 | 用 root 重跑 scripts/provision-databases.sql；单库布局不会出现 |
+| Unsupported engine ... node v22 | 本机 Node 低于要求的 22.18 或高于 24 | 升级到 22.18–24；当前工作区下限已调整为 22.18 |
+
+## 首次启动顺序
+
+```powershell
+mysql -h 192.168.1.185 -P 7777 -u root -p < scripts/provision-databases.sql
+pnpm run secrets:init
+pnpm run db:plan
+pnpm run db:sync "--digest=<上一步输出的 sha256>"
+pnpm run db:check
+pnpm --filter @closechat/api-server dev
+```
+
+.env 里必须至少有 CLOSECHAT_DB_MYSQL_HOST/PORT/USER/PASSWORD/DATABASE=qzx_croom，
+以及 CLOSECHAT_KEY_DB_MYSQL_* 与 CLOSECHAT_AUDIT_DB_MYSQL_* 三套连接。数据库为空时服务会拒绝启动并提示先跑 db:plan。
+
+## 注册第一个账号
+
+注册需要邀请码，由管理面板创建。先启动管理端完成根初始化，再在“邀请码”页创建。
+
+以下 SQL 仅作为无管理端时的应急手段，正常流程不使用：
+
+```powershell
+node -e "const c=require('crypto');console.log(c.createHash('sha256').update('demo-invite-code-0001').digest('hex'))"
+mysql -h 192.168.1.185 -P 7777 -u croom -p qzx_croom -e "INSERT INTO invitations (invitation_id,code_digest,max_uses,used_count,created_by) VALUES (UUID_TO_BIN(UUID()),UNHEX('<上一步的十六进制>'),5,0,UUID_TO_BIN(UUID()))"
+```
+
+## 管理端
+
+开发阶段不用单独起管理端：`pnpm run dev` 已经让 17883 同时提供管理页面、管理 API 与热更新，
+入口就是 <http://127.0.0.1:17883/admin/>，没有第二个页面地址，也不会出现只有 API 的裸端口。
+
+首次启动会打印一次性初始化令牌并写入 `.local/admin-bootstrap.txt`（60 分钟内有效、用后即焚）。
+用它在页面完成根管理员初始化（口令 + 绑定验证器），之后邀请码、用户状态、授权与审计都在管理端操作，
+不再手写 SQL。管理端与聊天端端口、会话、页面产物完全分离。
+
+生产或 `dev:build` 下才由进程自己提供静态产物：
+
+```powershell
+pnpm --filter @closechat/frontend build:admin          # 产物在 packages/frontend/dist-admin
+$env:CLOSECHAT_ADMIN_WEB_ROOT='D:\my213\closechat\packages\frontend\dist-admin'
+node packages/api-server/src/admin/admin-server.ts      # 127.0.0.1:17883，直接提供 dist-admin
+```
+
+## 集成测试（需真实服务）
+
+```powershell
+$env:CLOSECHAT_TEST_DATABASE_URL='mysql://fixture:pw@127.0.0.1:3306/closechat_test'
+$env:CLOSECHAT_TEST_KEY_DATABASE_URL='mysql://fixture:pw@127.0.0.1:3308/closechat_keys_test'
+$env:CLOSECHAT_TEST_AUDIT_DATABASE_URL='mysql://fixture:pw@127.0.0.1:3307/closechat_audit_test'
+$env:CLOSECHAT_TEST_REDIS_URL='redis://127.0.0.1:6379/15'
+pnpm run test:integration
+```
+
+## CI
+
+[.github/workflows/check.yml](../.github/workflows/check.yml) 启动三个 MySQL 与一个 Redis 服务，
+依次跑安装、两个包的类型检查、`pnpm run check`、集成测试。仓库尚无 GitHub 运行记录。

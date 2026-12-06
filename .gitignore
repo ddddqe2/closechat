@@ -3,6 +3,7 @@
 !.env.example
 node_modules/
 dist/
+dist-admin/
 release/
 coverage/
 *.tsbuildinfo
@@ -10,3 +11,5 @@ coverage/
 .pnpm-store/
 .local/
 keys/
+_bin/
+_audit/

@@ -1,0 +1,84 @@
+# 打 tag 即发布：三个平台各构建一次归档，汇总后附到同名 GitHub Release，并带 SHA256SUMS。
+# 标签必须与 package.json 的版本一致，避免同一个 tag 发出两个不同的包。
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  archive:
+    name: archive (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+          - os: windows-latest
+            platform: windows
+          - os: macOS-latest
+            platform: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.24.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run package -- --platform ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: closechat-${{ matrix.platform }}
+          path: |
+            release/*.tar.gz
+            release/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: archive
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 标签与版本一致
+        run: |
+          version="v$(node -p 'require("./package.json").version')"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME 与版本 $version 不一致" >&2
+            exit 1
+          fi
+      - name: 校验并为归档生成摘要
+        run: |
+          set -e
+          ls -l dist
+          for archive in dist/*.tar.gz dist/*.zip; do
+            [ -f "$archive" ] || continue
+            tar -tf "$archive" > /tmp/listing.txt
+            for entry in start.sh start.command start.cmd admin.sh admin.cmd; do
+              grep -q "/$entry" /tmp/listing.txt || { echo "缺少 $entry"; exit 1; }
+            done
+          done
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: 附到 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --title "$tag" --notes-from-tag
+          fi
+          gh release upload "$tag" dist/*.tar.gz dist/*.zip dist/SHA256SUMS --clobber

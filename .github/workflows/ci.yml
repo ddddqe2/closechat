@@ -1,0 +1,138 @@
+# 每次推送与 PR 的闸门：完整测试套件、三个包的类型检查、前端双入口构建、带真实依赖的集成测试。
+# 任何一项失败都留下可复现的命令，不靠"本地跑过"。
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  npm_config_registry: https://registry.npmjs.org/
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.24.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # 工作区契约 + 全部离线测试；命令与维护者本地执行的那条完全一致。
+      - run: pnpm run check
+      - name: 类型检查（三个包）
+        run: |
+          pnpm --filter @closechat/api-server run typecheck
+          pnpm --filter @closechat/ws-server run typecheck
+          pnpm --filter @closechat/frontend run typecheck
+
+  frontend:
+    name: frontend
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.24.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @closechat/frontend run typecheck
+      - name: 双入口构建
+        run: |
+          pnpm --filter @closechat/frontend run build:chat
+          pnpm --filter @closechat/frontend run build:admin
+      - name: 产物齐全
+        run: |
+          test -f packages/frontend/dist/index.html
+          test -f packages/frontend/dist-admin/admin.html
+          du -sh packages/frontend/dist packages/frontend/dist-admin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: |
+            packages/frontend/dist
+            packages/frontend/dist-admin
+
+  integration:
+    name: integration
+    runs-on: ubuntu-24.04
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: closechat_test
+          MYSQL_USER: fixture
+          MYSQL_PASSWORD: closechat-ci-only
+          MYSQL_ROOT_PASSWORD: closechat-ci-only
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pclosechat-ci-only"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=24
+      mysql-keys:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: closechat_keys_test
+          MYSQL_USER: fixture
+          MYSQL_PASSWORD: closechat-keys-ci-only
+          MYSQL_ROOT_PASSWORD: closechat-keys-ci-only
+        ports:
+          - 3308:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pclosechat-keys-ci-only"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=24
+      mysql-audit:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: closechat_audit_test
+          MYSQL_USER: fixture
+          MYSQL_PASSWORD: closechat-audit-ci-only
+          MYSQL_ROOT_PASSWORD: closechat-audit-ci-only
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pclosechat-audit-ci-only"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=24
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=12
+    env:
+      CLOSECHAT_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+      CLOSECHAT_TEST_DATABASE_URL: mysql://fixture:closechat-ci-only@127.0.0.1:3306/closechat_test
+      CLOSECHAT_TEST_KEY_DATABASE_URL: mysql://fixture:closechat-keys-ci-only@127.0.0.1:3308/closechat_keys_test
+      CLOSECHAT_TEST_AUDIT_DATABASE_URL: mysql://fixture:closechat-audit-ci-only@127.0.0.1:3307/closechat_audit_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.24.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run test:integration
