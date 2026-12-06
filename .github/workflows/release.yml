@@ -60,16 +60,17 @@ jobs:
             echo "tag $GITHUB_REF_NAME 与版本 $version 不一致" >&2
             exit 1
           fi
-      - name: 校验并为归档生成摘要
+      - name: 三个平台齐全并生成摘要
         run: |
           set -e
           ls -l dist
-          for archive in dist/*.tar.gz dist/*.zip; do
-            [ -f "$archive" ] || continue
-            tar -tf "$archive" > /tmp/listing.txt
-            for entry in start.sh start.command start.cmd admin.sh admin.cmd; do
-              grep -q "/$entry" /tmp/listing.txt || { echo "缺少 $entry"; exit 1; }
-            done
+          version="$(node -p 'require("./package.json").version')"
+          for platform in linux macos windows; do
+            if [ "$platform" = "windows" ]; then
+              test -f "dist/closechat-$version-$platform.zip" || { echo "缺少 $platform 归档"; exit 1; }
+            else
+              test -f "dist/closechat-$version-$platform.tar.gz" || { echo "缺少 $platform 归档"; exit 1; }
+            fi
           done
           (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
           cat dist/SHA256SUMS

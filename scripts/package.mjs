@@ -103,6 +103,11 @@ writeFileSync(join(releaseRoot, 'README.txt'), [
   '',
 ].join('\n'));
 
+// 入口在打包前就核对：归档格式各不相同，用 tar 去读 zip 只会得到假错误。
+for (const entry of ['start.sh', 'start.command', 'start.cmd', 'admin.sh', 'admin.cmd']) {
+  if (!existsSync(join(releaseRoot, entry))) throw new Error('缺少启动入口：' + entry);
+}
+
 console.log('[package] 归档 ' + archive);
 rmSync(archive, { force: true });
 if (platform === 'windows') {
