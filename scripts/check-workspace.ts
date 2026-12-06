@@ -82,7 +82,8 @@ function main(): void {
   if (args.length && (args.length !== 1 || args[0] !== '--local')) throw new Error('Unknown workspace check arguments');
   const local = args[0] === '--local';
   const fromRoot = (file: string) => resolve(root, file);
-  for (const dir of ['docs', '_audit', 'dev', 'scripts', 'tests', ...packages.map((name) => 'packages/' + name + '/src')]) {
+  // _audit 只在本机维护，不入库，因此不参与仓库布局校验。
+  for (const dir of ['docs', 'dev', 'scripts', 'tests', ...packages.map((name) => 'packages/' + name + '/src')]) {
     if (!statSync(fromRoot(dir)).isDirectory()) throw new Error('Missing directory: ' + dir);
   }
   for (const name of packages) {
