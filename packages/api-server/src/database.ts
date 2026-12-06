@@ -5,6 +5,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createPool } from 'mysql2/promise';
+import { log } from './log.ts';
 import type { Pool } from 'mysql2/promise';
 import type { DatabaseRole } from './schema.ts';
 
@@ -98,12 +99,25 @@ export function resolveTls(input: { base: string; host: string; ca: string | und
   if (['127.0.0.1', '::1', 'localhost'].includes(input.host)) return 'disabled';
   const setting = (input.env[input.base + '_TLS'] ?? '').trim().toLowerCase();
   if (setting === 'off') {
-    if (input.env.NODE_ENV !== 'development') throw new Error('生产环境数据库连接必须验证 TLS');
-    if (!isPrivateNetwork(input.host)) throw new Error('只有私有网段允许显式关闭数据库 TLS');
+    // 显式关闭就照办，只留一句警告；把运维的明确配置挡在启动之前，等于让人无路可走。
+    warnOnce(input.base, input.host, input.env.NODE_ENV === 'production');
     return 'disabled';
   }
-  if (setting && setting !== 'verify') throw new Error('未知的数据库 TLS 设置 ' + input.base + '_TLS');
-  throw new Error('远程数据库需要 ' + input.base + '_SSL_CA_FILE，或开发环境对私有网段显式设置 ' + input.base + '_TLS=off');
+  if (setting === '' || setting === 'verify') {
+    throw new Error('远程数据库需要 ' + input.base + '_SSL_CA_FILE；没有证书时显式写 ' + input.base + '_TLS=off');
+  }
+  throw new Error('未知的数据库 TLS 设置 ' + input.base + '_TLS');
+}
+
+const warned = new Set<string>();
+
+function warnOnce(base: string, host: string, isProduction: boolean): void {
+  const key = base + '|' + host;
+  if (warned.has(key)) return;
+  warned.add(key);
+  log('warn', '数据库连接不校验 TLS', {
+    target: host, setting: base + '_TLS=off', scope: isProduction ? 'production' : 'development',
+  });
 }
 
 export function isPrivateNetwork(host: string): boolean {

@@ -27,10 +27,13 @@ test('a private network database needs an explicit development opt-out', () => {
   assert.equal(targets[0]!.client === 'mysql' && targets[0]!.tls, 'disabled');
 });
 
-test('the opt-out is refused outside development and outside private networks', () => {
+test('the opt-out is honoured everywhere and only warns', () => {
   const lan = { CLOSECHAT_DB_MYSQL_HOST: '192.168.1.185', CLOSECHAT_DB_MYSQL_TLS: 'off' };
-  assert.throws(() => resolveDatabaseTargets(fixture({ ...lan, NODE_ENV: 'production' })), /必须验证 TLS/);
-  assert.throws(() => resolveDatabaseTargets(fixture({ ...lan, CLOSECHAT_DB_MYSQL_HOST: '203.0.113.10' })), /私有网段/);
+  // 生产与公网地址都不再阻止启动：显式选择就照办，运维看那一行警告自己判断。
+  for (const env of [fixture({ ...lan, NODE_ENV: 'production' }), fixture({ ...lan, CLOSECHAT_DB_MYSQL_HOST: '203.0.113.10' })]) {
+    const target = resolveDatabaseTargets(env)[0]!;
+    assert.equal(target.client === 'mysql' && target.tls, 'disabled');
+  }
 });
 
 test('a CA file always wins and forces verified TLS', () => {

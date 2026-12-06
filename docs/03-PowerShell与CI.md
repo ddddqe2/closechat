@@ -117,7 +117,7 @@ release/closechat-<版本>-<平台>.zip         windows
 
 | 现象 | 原因 | 处置 |
 | --- | --- | --- |
-| 远程数据库需要 CLOSECHAT_DB_MYSQL_SSL_CA_FILE | 库在私有网段且未配 CA | 开发环境显式加 `CLOSECHAT_DB_MYSQL_TLS=off`（只允许私有网段）；生产必须配 CA |
+| 远程数据库需要 CLOSECHAT_DB_MYSQL_SSL_CA_FILE | 库不在回环且未配 CA | 显式写 `CLOSECHAT_DB_MYSQL_TLS=off`；照常启动，只打印一行警告，不再拒绝启动 |
 | 缺少数据库配置 CLOSECHAT_KEY_DB_* | 按三库布局解析但只配了业务库 | 要么补齐两套连接，要么设置 `CLOSECHAT_DB_LAYOUT=single` 只用业务库 |
 | 缺少数据库配置 CLOSECHAT_DB_MYSQL_SCHEMA_USER | 旧版本要求独立 schema 账号 | 已改为缺省回退到部署账号；仍报错说明 `.env` 里显式留空且无运行账号 |
 | Access denied ... 'qzx_croom_keys' | 仅出现在三库布局且未授权 | 用 root 重跑 scripts/provision-databases.sql；单库布局不会出现 |
