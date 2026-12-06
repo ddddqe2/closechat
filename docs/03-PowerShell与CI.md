@@ -89,13 +89,18 @@ pnpm run package -- --skip-build        # 复用已构建的前端产物
 ```text
 release/closechat-<版本>-<平台>.tar.gz      linux 与 macos
 release/closechat-<版本>-<平台>.zip         windows
-  ├─ packages/{shared,ws-server,api-server}/src    服务端源码
-  ├─ packages/frontend/dist、dist-admin            已构建页面
-  ├─ pnpm-workspace.yaml、pnpm-lock.yaml、.npmrc
-  ├─ .env.example
-  ├─ start.sh / start.command / start.cmd          聊天入口（三个平台）
-  └─ admin.sh / admin.cmd                          管理端入口
+
+归档根就是部署根，解压后直接得到：
+
+  packages/{shared,ws-server,api-server}/src    服务端源码
+  packages/frontend/dist、dist-admin            已构建页面
+  pnpm-workspace.yaml、pnpm-lock.yaml、.npmrc
+  .env.example
+  start.sh / start.command / start.cmd          聊天入口（三个平台）
+  admin.sh / admin.cmd                          管理端入口
 ```
+
+归档里不再套一层同版本目录：解压到部署目录即可直接启动，不会出现 `closechat-0.0.0-linux/closechat-0.0.0-linux` 这种多一层的路径。
 
 归档内不含 `node_modules`：`argon2` 与 `sharp` 是原生模块，必须按目标平台编译，所以归档按平台分开，
 首次启动脚本会在目标机上安装生产依赖。换平台请用对应归档，不要跨平台搬运。

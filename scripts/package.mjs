@@ -8,7 +8,7 @@
  *   pnpm run package -- --skip-build # 复用已构建的前端产物
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -110,10 +110,13 @@ for (const entry of ['start.sh', 'start.command', 'start.cmd', 'admin.sh', 'admi
 
 console.log('[package] 归档 ' + archive);
 rmSync(archive, { force: true });
+// 归档根就是部署根：解压即得到 start.sh、packages/ 等，不再多套一层以版本命名的目录，
+// 也不用 ./ 前缀，任何解压工具展开都得到同样的相对路径。
+const entries = readdirSync(releaseRoot);
 if (platform === 'windows') {
   // Windows 自带 bsdtar 可直接产出 zip（-a 按扩展名推断格式）。
-  execFileSync('tar', ['-a', '-c', '-f', archive, '-C', join(root, 'release'), name], { stdio: 'inherit' });
+  execFileSync('tar', ['-a', '-c', '-f', archive, '-C', releaseRoot, ...entries], { stdio: 'inherit' });
 } else {
-  execFileSync('tar', ['-czf', archive, '-C', join(root, 'release'), name], { stdio: 'inherit' });
+  execFileSync('tar', ['-czf', archive, '-C', releaseRoot, ...entries], { stdio: 'inherit' });
 }
 console.log('[package] 完成：' + archive);

@@ -27,7 +27,7 @@
 - `scripts/package.mjs` + `pnpm run package`：构建前端 → 组装 `release/closechat-<版本>-<平台>` → 归档；
   linux/macos 出 `.tar.gz`，windows 出 `.zip`。本机已实跑两种归档（624 KB / 659 KB），内含
   `start.sh`、`start.command`、`start.cmd` 与 `admin.sh`、`admin.cmd`。
-- 归档不含 `node_modules`：`argon2`、`sharp` 是原生模块，按平台编译，首次启动在目标机安装。
+- 归档不再套一层同版本目录：条目直接是 `start.sh`、`packages/` 等，解压即部署；`node_modules`：`argon2`、`sharp` 是原生模块，按平台编译，首次启动在目标机安装。
 
 ## 2026-12-06 登录被拒：设备主键把浏览器锁给一个账号
 
