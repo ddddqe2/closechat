@@ -6,50 +6,56 @@ import { statSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseEnv } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { validateIngressPaths } from '../packages/shared/src/endpoints.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const packages = ['frontend', 'api-server', 'ws-server', 'shared'];
 const portGroups = [
-  ['DEV_FRONTEND_PORT', 'DEV_API_PORT', 'DEV_WS_PORT', 'DEV_ADMIN_PORT'],
-  ['API_PORT', 'WS_PORT', 'ADMIN_PORT'],
+  ['DEV_HTTP_PORT', 'DEV_ADMIN_PORT'],
+  ['HTTP_PORT', 'ADMIN_PORT'],
 ];
-const paths = ['API_PATH', 'WS_PATH', 'ADMIN_PATH'];
 const prefix = 'CLOSECHAT_';
 
+/**
+ * Configuration contract: the shipped example must describe a working development setup and
+ * contain no populated credential, no machine-specific path and no unsupported database
+ * dialect. A real .env is only checked for the values a process cannot invent.
+ */
 export function validateEnvironment(env: Record<string, string>, local = false): string[] {
   const errors: string[] = [];
   const read = (key: string) => env[prefix + key] ?? '';
-  const scopes = ['API', 'WS', 'ADMIN'];
   const validPort = (value: string) => /^[1-9][0-9]{0,4}$/.test(value) && Number(value) <= 65535;
   if (env.NODE_ENV !== 'development') errors.push('Expected NODE_ENV=development for the baseline check');
-  if (!['127.0.0.1', '::1'].includes(read('HOST'))) errors.push('Development bind host must be loopback');
+  const bindable = (value: string) => /^(?:\d{1,3}\.){3}\d{1,3}$/.test(value) || value === '::' || value === '::1' || /^[0-9a-f:]+$/i.test(value);
+  if (!bindable(read('HOST'))) errors.push('CLOSECHAT_HOST must be an IP address to bind');
+  if (!bindable(read('ADMIN_HOST'))) errors.push('CLOSECHAT_ADMIN_HOST must be an IP address to bind');
   for (const group of portGroups) {
     const ports = group.map(read);
     if (ports.some((port) => !validPort(port))) errors.push('Invalid listener port in ' + group.join(', '));
     if (new Set(ports).size !== ports.length) errors.push('Listener ports collide in ' + group.join(', '));
   }
-  for (const path of paths) {
-    if (!/^\/[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(read(path))) errors.push('Invalid path: ' + path);
-  }
-  for (let i = 0; i < scopes.length; i++) {
-    for (let j = i + 1; j < scopes.length; j++) {
-      const a = read(scopes[i] + '_PATH');
-      const b = read(scopes[j] + '_PATH');
-      if (a === b || a.startsWith(b + '/') || b.startsWith(a + '/')) errors.push('Listener paths overlap');
-    }
-  }
+  try { validateIngressPaths(read('WS_PATH'), read('ADMIN_PATH')); }
+  catch { errors.push('Ingress paths are invalid or overlap'); }
+
+  // Public origins are production-only: a self-hosted deployment may use any port, so only
+  // the protocol and the absence of embedded credentials are enforced.
   const origin = (key: string): string | undefined => {
+    const value = read(key).trim();
+    if (!value) return undefined;
     try {
-      const url = new URL(read(key));
+      const url = new URL(value);
       if (url.protocol === 'https:' && !url.username && !url.password && url.pathname === '/' && !url.search && !url.hash) return url.origin;
-    } catch { /* Report only the key, since the URL might include credentials. */ }
+    } catch { /* Reported below without echoing the value. */ }
     errors.push('Expected an HTTPS origin in ' + key);
+    return undefined;
   };
   const publicOrigin = origin('PUBLIC_URL');
   const adminOrigin = origin('ADMIN_URL');
-  if (publicOrigin && publicOrigin === adminOrigin) errors.push('Public and administration origins must differ');
+  if (publicOrigin && adminOrigin && publicOrigin === adminOrigin) errors.push('Public and administration origins must differ');
+
   if (!read('DB_MYSQL_HOST') || !validPort(read('DB_MYSQL_PORT')) || !read('DB_MYSQL_USER')) errors.push('Invalid MySQL endpoint or identity');
-  if (read('DB_MYSQL_DATABASE') !== 'qzx_croom') errors.push('Development database must be qzx_croom');
+  if (read('DB_LAYOUT') !== 'single' && read('DB_LAYOUT') !== 'separate') errors.push('CLOSECHAT_DB_LAYOUT must be single or separate');
+  if (read('DB_MYSQL_DATABASE') !== 'qzx_croom') errors.push('The business database must be qzx_croom (single deployment database)');
   if (local ? !read('DB_MYSQL_PASSWORD').trim() : read('DB_MYSQL_PASSWORD') !== '') errors.push(local ? 'MySQL password is missing' : 'The example must not contain a MySQL password');
   try {
     const redis = new URL(read('REDIS_URL'));
@@ -57,8 +63,16 @@ export function validateEnvironment(env: Record<string, string>, local = false):
     if (!local && (redis.username || redis.password)) errors.push('The example must not contain Redis credentials');
   } catch { errors.push('Invalid Redis URL'); }
   if (!/^closechat:[a-zA-Z0-9:_-]*$/.test(read('REDIS_PREFIX'))) errors.push('Invalid Redis namespace');
-  if (!local) for (const key of ['KEY_DIR', 'ADMIN_SECRET_FILE', 'AUDIT_DSN', 'JWT_SIGNING_KEY_FILE', 'RSA_KEY_FILE']) {
-    if (!(prefix + key in env) || read(key) !== '') errors.push('Expected a blank template entry: ' + key);
+
+  // The product stores data in MySQL only, keeps secrets in .local/secrets.env and derives
+  // client paths from the workspace, so the template must not carry any of those knobs.
+  if (!local) {
+    for (const key of ['DB_CLIENT', 'DB_PG_HOST', 'DB_SQLITE_FILE', 'KEY_DB_CLIENT', 'AUDIT_DB_CLIENT', 'AUDIT_DSN', 'KEY_DIR', 'WEB_ROOT', 'ADMIN_WEB_ROOT']) {
+      if (prefix + key in env) errors.push('Unsupported or machine-specific key in the example: ' + key);
+    }
+    for (const key of ['DB_MYSQL_SCHEMA_USER', 'DB_MYSQL_SCHEMA_PASSWORD', 'DB_MYSQL_SSL_CA_FILE']) {
+      if ((prefix + key in env) && read(key) !== '') errors.push('Expected a blank template entry: ' + key);
+    }
   }
   return errors;
 }
