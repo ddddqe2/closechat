@@ -1,0 +1,419 @@
+/*
+ * Friend graph, conversation bootstrap, history paging and read state.
+ * Routes answer only for the authenticated account; friendship state is the authority
+ * for whether a conversation may accept new messages. Friend changes are pushed to the
+ * peer's live devices and recovered from the sync snapshot after a reconnect.
+ */
+import type { Pool } from 'mysql2/promise';
+import { randomUUID } from 'node:crypto';
+import sharp from 'sharp';
+import { normalizeUsername, parseAvatarDataUrl, projectExactDiscovery, projectProfile, updateProfile, type ProfileRecord } from '@closechat/shared/profile';
+import type { ConversationState, FriendState, Presence, ServerFrame } from '@closechat/shared/protocol';
+import type { HistoryQuery, MessageStore } from '@closechat/shared/chat-store';
+import { EP } from '@closechat/shared/endpoints';
+
+export interface SocialEvents {
+  toAccount(accountId: string, frame: ServerFrame): void;
+}
+
+export interface SocialDeps {
+  pool: Pool;
+  store: MessageStore;
+  lookupLimit?: (remoteAddress: string, username: string) => Promise<{ allowed: boolean; retryAfterSeconds?: number }>;
+  /** Daily rename budget; undefined disables renaming rather than allowing it unpoliced. */
+  renameLimit?: (accountId: string, consume: boolean) => Promise<{ allowed: boolean; remaining: number }>;
+  history: (conversationId: string, query: HistoryQuery, deviceId: string) => Promise<Array<{ seq: number; ciphertext: string; sender: string; at: number }>>;
+  presence: (accountIds: readonly string[]) => Promise<Record<string, Presence>>;
+  events: SocialEvents;
+}
+
+type Friendship = 'none' | 'pending_out' | 'pending_in' | 'accepted';
+
+const HISTORY_PAGE = 50;
+
+function profilePrivacy(row: Record<string, any>) {
+  return { profile: row.profile_visibility, nickname: row.nickname_visibility, bio: row.bio_visibility,
+    joinedAt: row.joined_at_visibility, isSearchable: Boolean(row.searchable), sharesPresence: Boolean(row.shares_presence) };
+}
+
+function profileFromRow(row: Record<string, any>): ProfileRecord {
+  const parsed = row.avatar_base64 ? parseAvatarDataUrl(row.avatar_base64) : { ok: true as const, avatar: null };
+  return { accountId: row.account_id, username: row.username, nickname: row.nickname, bio: row.bio ?? '',
+    joinedAt: new Date(row.joined_at).toISOString(), avatar: parsed.ok ? parsed.avatar : null, privacy: profilePrivacy(row) };
+}
+
+async function normalizeAvatar(input: unknown): Promise<{ ok: true; avatar: string | null } | { ok: false; error: string }> {
+  if (input === null || input === '') return { ok: true, avatar: null };
+  const parsed = parseAvatarDataUrl(input);
+  if (!parsed.ok || !parsed.avatar || typeof input !== 'string') return { ok: false, error: 'invalid_avatar' };
+  const bytes = Buffer.from(input.slice(input.indexOf(',') + 1), 'base64');
+  if (bytes.length > 512 * 1024) return { ok: false, error: 'avatar_too_large' };
+  try {
+    const image = sharp(bytes, { limitInputPixels: 2_000_000, failOn: 'error' });
+    const metadata = await image.metadata();
+    if (!metadata.width || !metadata.height || metadata.width * metadata.height > 2_000_000 || !['png', 'jpeg', 'webp'].includes(metadata.format ?? '')) return { ok: false, error: 'invalid_avatar' };
+    const output = await image.rotate().resize({ width: 512, height: 512, fit: 'inside', withoutEnlargement: true }).webp({ quality: 82 }).toBuffer();
+    return { ok: true, avatar: 'data:image/webp;base64,' + output.toString('base64') };
+  } catch { return { ok: false, error: 'invalid_avatar' }; }
+}
+
+async function friendship(pool: Pool, accountId: string, peerId: string): Promise<Friendship> {
+  const [rows] = await pool.execute(
+    'SELECT status, BIN_TO_UUID(requested_by) AS requested_by FROM friends WHERE account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?)',
+    [accountId, peerId],
+  );
+  const row = (rows as Array<{ status: string; requested_by: string }>)[0];
+  if (!row) return 'none';
+  if (row.status === 'accepted') return 'accepted';
+  if (row.status === 'removed') return 'none';
+  return row.requested_by === accountId ? 'pending_out' : 'pending_in';
+}
+
+async function findByUsername(pool: Pool, username: string) {
+  const [rows] = await pool.execute(
+    'SELECT BIN_TO_UUID(account_id) AS account_id, username, nickname, bio, joined_at, avatar_base64, profile_visibility, nickname_visibility, bio_visibility, joined_at_visibility, searchable, shares_presence FROM users WHERE username = ? COLLATE ascii_general_ci AND status = \'active\' LIMIT 1',
+    [username],
+  );
+  return (rows as Array<Record<string, any>>)[0];
+}
+
+const pageLimit = (value: unknown): number => {
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? Math.min(parsed, HISTORY_PAGE) : HISTORY_PAGE;
+};
+const sequenceArg = (value: unknown): number | undefined => {
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+};
+
+export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: string; deviceId: string }): Promise<boolean> {
+  const path = ctx.path as string;
+  const method = ctx.method as string;
+  const body = (ctx.request.body ?? {}) as Record<string, unknown>;
+  const write = (status: number, code: string, message: string, data: unknown = null) => {
+    ctx.status = status;
+    ctx.body = { code, message, data, request_id: ctx.state.requestId };
+  };
+
+  if (path === EP.profile.self && method === 'GET') {
+    const [rows] = await deps.pool.execute(
+      'SELECT BIN_TO_UUID(account_id) AS account_id, username, nickname, bio, joined_at, avatar_base64, profile_visibility, nickname_visibility, bio_visibility, joined_at_visibility, searchable, shares_presence FROM users WHERE account_id = UUID_TO_BIN(?) AND status = \'active\' LIMIT 1',
+      [claims.sub],
+    );
+    const row = (rows as Array<Record<string, any>>)[0];
+    if (!row) { write(404, 'not_found', 'Profile is unavailable'); return true; }
+    const renameBudget = deps.renameLimit
+      ? await deps.renameLimit(claims.sub, false).catch(() => ({ allowed: true, remaining: 0 }))
+      : { allowed: true, remaining: 0 };
+    ctx.body = { code: 0, message: 'ok', data: { account_id: row.account_id, username: row.username,
+      nickname: row.nickname, bio: row.bio, joined_at: new Date(row.joined_at).toISOString(), avatar: row.avatar_base64,
+      privacy: profilePrivacy(row), username_changes_remaining: renameBudget.remaining } };
+    return true;
+  }
+
+  if (path === EP.profile.self && method === 'PATCH') {
+    const [rows] = await deps.pool.execute(
+      'SELECT BIN_TO_UUID(account_id) AS account_id, username, nickname, bio, joined_at, avatar_base64, profile_visibility, nickname_visibility, bio_visibility, joined_at_visibility, searchable, shares_presence FROM users WHERE account_id = UUID_TO_BIN(?) AND status = \'active\' LIMIT 1',
+      [claims.sub],
+    );
+    const row = (rows as Array<Record<string, any>>)[0];
+    if (!row) { write(404, 'not_found', 'Profile is unavailable'); return true; }
+    const avatarInput = Object.hasOwn(body, 'avatar') ? await normalizeAvatar(body.avatar) : { ok: true as const, avatar: row.avatar_base64 as string | null };
+    if (!avatarInput.ok) { write(400, avatarInput.error, 'Avatar is invalid'); return true; }
+    const record = profileFromRow(row);
+    const patch = { ...body };
+    delete patch.avatar;
+
+    // A rename is identity, not a profile field: it needs a budget and a uniqueness check
+    // the pure profile patch cannot do, and it keeps the case the owner typed.
+    let renamed: string | null = null;
+    let remaining = 0;
+    if (Object.hasOwn(patch, 'username')) {
+      const candidate = normalizeUsername(patch.username);
+      delete patch.username;
+      if (!candidate) {
+        write(400, 'invalid_username', 'Username is invalid', { fields: { username: 'invalid_username' } });
+        return true;
+      }
+      if (candidate !== row.username) {
+        if (!deps.renameLimit) { write(503, 'rename_unavailable', 'Renaming is unavailable'); return true; }
+        let budget;
+        try { budget = await deps.renameLimit(claims.sub, true); }
+        catch { write(503, 'admission_unavailable', 'Renaming is temporarily unavailable'); return true; }
+        remaining = budget.remaining;
+        if (!budget.allowed) {
+          ctx.set('retry-after', '86400');
+          write(429, 'username_change_limited', 'Username changes are limited to three per day');
+          return true;
+        }
+        const [taken] = await deps.pool.execute(
+          'SELECT 1 FROM users WHERE username = ? COLLATE ascii_general_ci AND account_id <> UUID_TO_BIN(?) LIMIT 1',
+          [candidate, claims.sub],
+        );
+        if ((taken as unknown[]).length) {
+          write(409, 'username_unavailable', 'Username is unavailable', { fields: { username: 'username_unavailable' } });
+          return true;
+        }
+        await deps.pool.execute('UPDATE users SET username = ?, updated_at = NOW(3) WHERE account_id = UUID_TO_BIN(?)', [candidate, claims.sub]);
+        renamed = candidate;
+      } else if (deps.renameLimit) {
+        remaining = (await deps.renameLimit(claims.sub, false).catch(() => ({ allowed: true, remaining: 0 }))).remaining;
+      }
+    }
+
+    const result = updateProfile(record, claims.sub, patch);
+    if (!result.ok) { write(400, result.error, 'Profile fields are invalid', { fields: { [fieldOf(result.error)]: result.error } }); return true; }
+    const normalized = avatarInput.avatar;
+    await deps.pool.execute(
+      'UPDATE users SET nickname = ?, bio = ?, avatar_base64 = ?, profile_visibility = ?, nickname_visibility = ?, bio_visibility = ?, joined_at_visibility = ?, searchable = ?, shares_presence = ?, updated_at = NOW(3) WHERE account_id = UUID_TO_BIN(?)',
+      [result.profile.nickname, result.profile.bio, normalized, result.profile.privacy.profile, result.profile.privacy.nickname,
+        result.profile.privacy.bio, result.profile.privacy.joinedAt, result.profile.privacy.isSearchable, result.profile.privacy.sharesPresence, claims.sub],
+    );
+    ctx.body = { code: 0, message: 'Profile updated', data: { account_id: result.profile.accountId,
+      username: renamed ?? result.profile.username, nickname: result.profile.nickname, bio: result.profile.bio,
+      joined_at: result.profile.joinedAt, avatar: normalized, privacy: result.profile.privacy,
+      username_changes_remaining: remaining } };
+    return true;
+  }
+
+  if ((path === EP.profile.lookup || path.startsWith('/api/v1/profiles/')) && method === 'GET') {
+    const queryUsername = path === EP.profile.lookup ? String(ctx.query.username ?? '') : decodeURIComponent(path.slice('/api/v1/profiles/'.length));
+    const canonical = normalizeUsername(queryUsername);
+    if (path === EP.profile.lookup && canonical && deps.lookupLimit) {
+      let budget;
+      try { budget = await deps.lookupLimit(ctx.request.ip, canonical); }
+      catch { write(503, 'admission_unavailable', 'Search is temporarily unavailable'); return true; }
+      if (!budget.allowed) {
+        ctx.set('retry-after', String(budget.retryAfterSeconds ?? 60));
+        write(429, 'rate_limited', 'Try again later');
+        return true;
+      }
+    }
+    const row = canonical ? await findByUsername(deps.pool, canonical) : null;
+    const actorRows = await deps.pool.execute('SELECT username FROM users WHERE account_id = UUID_TO_BIN(?) LIMIT 1', [claims.sub]);
+    const actor = (actorRows[0] as Array<{ username: string }>)[0];
+    const relation = row && actor ? await friendship(deps.pool, claims.sub, row.account_id) : 'none';
+    if (path === EP.profile.lookup) {
+      const result = projectExactDiscovery(canonical, row ? { ...profileFromRow(row), privacy: profilePrivacy(row) } : null,
+        actor ? { accountId: claims.sub, friendship: relation === 'accepted' ? 'friend' : relation.startsWith('pending') ? 'pending' : 'available' } : null);
+      ctx.body = { code: 0, message: 'ok', data: { result } };
+      return true;
+    }
+    const view = row && actor ? projectProfile(profileFromRow(row), {
+      accountId: claims.sub, friendship: relation === 'accepted' ? 'friend' : relation.startsWith('pending') ? 'pending' : 'available',
+    }) : null;
+    if (!view) { write(404, 'not_found', 'Profile is unavailable'); return true; }
+    ctx.body = { code: 0, message: 'ok', data: view };
+    return true;
+  }
+
+  const username = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+
+  if (path === EP.friends.list && method === 'GET') {
+    const friends = await deps.store.friendsOf(claims.sub);
+    const statuses = await deps.presence(friends.map(friend => friend.account_id));
+    const data: FriendState[] = friends.map(friend => ({
+      account_id: friend.account_id, username: friend.username, nickname: friend.nickname, avatar: friend.avatar,
+      presence: friend.shares_presence ? statuses[friend.account_id] ?? 'offline' : 'unknown',
+    }));
+    ctx.body = { code: 0, message: 'ok', data: { friends: data } };
+    return true;
+  }
+
+  if (path === EP.friends.requests && method === 'GET') {
+    const requests = await deps.store.pendingRequests(claims.sub);
+    ctx.body = { code: 0, message: 'ok', data: { requests: requests.map(request => ({
+      account_id: request.account_id, username: request.username, nickname: request.nickname,
+      avatar: request.avatar, requested_at: request.requested_at,
+    })) } };
+    return true;
+  }
+
+  if ([EP.friends.request, EP.friends.accept, EP.friends.reject, EP.friends.remove].includes(path) && method === 'POST') {
+    if (!username) { write(400, 'invalid_request', 'Username is required', { fields: { username: 'username_required' } }); return true; }
+    const peer = await findByUsername(deps.pool, username);
+    if (!peer) { write(404, 'not_found', 'Account is unavailable'); return true; }
+    if (peer.account_id === claims.sub) { write(400, 'invalid_request', 'Cannot target your own account', { fields: { username: 'self' } }); return true; }
+    const current = await friendship(deps.pool, claims.sub, peer.account_id);
+
+    if (path === EP.friends.request) {
+      if (current === 'accepted') { write(409, 'already_friends', 'Already friends'); return true; }
+      if (current === 'pending_out') { write(409, 'already_requested', 'Request already sent'); return true; }
+      if (current === 'pending_in') {
+        await acceptPair(deps.pool, claims.sub, peer.account_id);
+        await pushAccepted(deps, claims.sub, peer.account_id);
+        ctx.body = { code: 0, message: 'accepted', data: { status: 'accepted' } };
+        return true;
+      }
+      await deps.pool.execute(
+        'INSERT INTO friends (account_id, friend_id, status, requested_by) VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), \'pending\', UUID_TO_BIN(?)) ON DUPLICATE KEY UPDATE status = \'pending\', requested_by = VALUES(requested_by), updated_at = NOW(3)',
+        [claims.sub, peer.account_id, claims.sub],
+      );
+      await deps.pool.execute(
+        'INSERT IGNORE INTO friends (account_id, friend_id, status, requested_by) VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), \'pending\', UUID_TO_BIN(?))',
+        [peer.account_id, claims.sub, claims.sub],
+      );
+      const requester = await deps.pool.execute('SELECT username, nickname, avatar_base64 FROM users WHERE account_id = UUID_TO_BIN(?) LIMIT 1', [claims.sub]);
+      const info = (requester[0] as Array<{ username: string; nickname: string; avatar_base64: string | null }>)[0];
+      deps.events.toAccount(peer.account_id, {
+        type: 'friend.request', request: {
+          account_id: claims.sub, username: info?.username ?? '', nickname: info?.nickname ?? '',
+          avatar: info?.avatar_base64 ?? null, requested_at: Date.now(),
+        },
+      });
+      ctx.body = { code: 0, message: 'requested', data: { status: 'pending_out' } };
+      return true;
+    }
+
+    if (path === EP.friends.accept) {
+      if (current !== 'pending_in') { write(409, 'no_request', 'No incoming request'); return true; }
+      await acceptPair(deps.pool, claims.sub, peer.account_id);
+      await pushAccepted(deps, claims.sub, peer.account_id);
+      ctx.body = { code: 0, message: 'accepted', data: { status: 'accepted' } };
+      return true;
+    }
+
+    if (current === 'none') { write(409, 'not_friends', 'Not friends'); return true; }
+    await deps.pool.execute(
+      'UPDATE friends SET status = \'removed\', updated_at = NOW(3) WHERE (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?)) OR (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?))',
+      [claims.sub, peer.account_id, peer.account_id, claims.sub],
+    );
+    deps.events.toAccount(peer.account_id, {
+      type: path === EP.friends.reject ? 'friend.rejected' : 'friend.removed', account_id: claims.sub,
+    });
+    await pushConversations(deps, claims.sub, peer.account_id);
+    ctx.body = { code: 0, message: path === EP.friends.reject ? 'rejected' : 'removed', data: { status: 'none' } };
+    return true;
+  }
+
+  if (path === EP.conversations.list && method === 'GET') {
+    const conversations = await deps.store.listConversations(claims.sub);
+    ctx.body = { code: 0, message: 'ok', data: { conversations: await decorate(deps, claims.sub, conversations) } };
+    return true;
+  }
+
+  if (path === EP.conversations.open && method === 'POST') {
+    if (!username) { write(400, 'invalid_request', 'Username is required', { fields: { username: 'username_required' } }); return true; }
+    const peer = await findByUsername(deps.pool, username);
+    if (!peer) { write(404, 'not_found', 'Account is unavailable'); return true; }
+    if ((await friendship(deps.pool, claims.sub, peer.account_id)) !== 'accepted') {
+      write(403, 'not_friends', 'Friendship is required');
+      return true;
+    }
+    const conversationId = await openConversation(deps.pool, claims.sub, peer.account_id);
+    const state = await deps.store.conversationFor(claims.sub, conversationId);
+    ctx.body = { code: 0, message: 'ok', data: { conversation_id: conversationId, conversation: state ? (await decorate(deps, claims.sub, [state]))[0] : null } };
+    return true;
+  }
+
+  if (path.startsWith(EP.conversations.list + '/') && path.endsWith('/messages') && method === 'GET') {
+    const conversationId = path.slice((EP.conversations.list + '/').length, path.length - '/messages'.length);
+    const state = await deps.store.conversationFor(claims.sub, conversationId);
+    if (!state) { write(403, 'not_a_member', 'Conversation is unavailable'); return true; }
+    const limit = pageLimit(ctx.query.limit);
+    const before = sequenceArg(ctx.query.before_seq);
+    const after = sequenceArg(ctx.query.after_seq);
+    const query: HistoryQuery = before !== undefined
+      ? { beforeSeq: before, limit, order: 'descending' }
+      : { ...(after !== undefined ? { afterSeq: after } : {}), limit, order: 'ascending' };
+    const messages = await deps.history(conversationId, query, claims.deviceId);
+    const hasMore = messages.length === limit;
+    ctx.body = { code: 0, message: 'ok', data: {
+      messages, conversation: (await decorate(deps, claims.sub, [state]))[0],
+      has_more: hasMore, next_before: messages.length ? messages[0]!.seq : null,
+    } };
+    return true;
+  }
+
+  if (path.startsWith(EP.conversations.list + '/') && path.endsWith('/read') && method === 'POST') {
+    const conversationId = path.slice((EP.conversations.list + '/').length, path.length - '/read'.length);
+    const seq = sequenceArg(body.seq);
+    if (seq === undefined) { write(400, 'invalid_request', 'Sequence is required'); return true; }
+    const state = await deps.store.markRead(claims.sub, conversationId, seq).catch(() => null);
+    if (!state) { write(403, 'not_a_member', 'Conversation is unavailable'); return true; }
+    const decorated = (await decorate(deps, claims.sub, [state]))[0]!;
+    deps.events.toAccount(claims.sub, { type: 'conversation.update', conversation: decorated });
+    ctx.body = { code: 0, message: 'ok', data: { conversation: decorated } };
+    return true;
+  }
+
+  return false;
+}
+
+function fieldOf(error: string): string {
+  return error.startsWith('invalid_nickname') ? 'nickname' : error.startsWith('invalid_bio') ? 'bio'
+    : error.startsWith('invalid_privacy') ? 'privacy' : 'form';
+}
+
+/** Presence is shown only for friends that opted in; everything else stays unknown. */
+async function decorate(deps: SocialDeps, viewerId: string, conversations: ConversationState[]): Promise<ConversationState[]> {
+  const friends = await deps.store.friendsOf(viewerId);
+  const statuses = await deps.presence(conversations.map(conversation => conversation.peer_account_id));
+  return conversations.map(conversation => {
+    const shared = friends.find(friend => friend.account_id === conversation.peer_account_id)?.shares_presence ?? false;
+    const status = shared ? statuses[conversation.peer_account_id] : undefined;
+    return { ...conversation, presence: status === 'online' ? 'online' : status === 'offline' ? 'offline' : 'unknown' };
+  });
+}
+
+async function pushAccepted(deps: SocialDeps, accountId: string, peerId: string): Promise<void> {
+  await pushConversations(deps, accountId, peerId);
+  for (const [owner, other] of [[accountId, peerId], [peerId, accountId]] as const) {
+    const [rows] = await deps.pool.execute(
+      'SELECT BIN_TO_UUID(u.account_id) AS account_id, u.username, u.nickname, u.avatar_base64, u.shares_presence FROM users u WHERE u.account_id = UUID_TO_BIN(?) LIMIT 1',
+      [other],
+    );
+    const info = (rows as Array<{ account_id: string; username: string; nickname: string; avatar_base64: string | null; shares_presence: number }>)[0];
+    if (!info) continue;
+    deps.events.toAccount(owner, { type: 'friend.accepted', friend: {
+      account_id: info.account_id, username: info.username, nickname: info.nickname,
+      avatar: info.avatar_base64 ?? null, presence: info.shares_presence ? 'online' : 'unknown',
+    } });
+  }
+}
+
+/** Both sides see the retained conversation flip to the non-friend state. */
+async function pushConversations(deps: SocialDeps, accountId: string, peerId: string): Promise<void> {
+  for (const owner of [accountId, peerId]) {
+    for (const conversation of await deps.store.listConversations(owner)) {
+      if (conversation.peer_account_id !== (owner === accountId ? peerId : accountId)) continue;
+      deps.events.toAccount(owner, { type: 'conversation.update', conversation: (await decorate(deps, owner, [conversation]))[0]! });
+    }
+  }
+}
+
+async function acceptPair(pool: Pool, accountId: string, peerId: string): Promise<void> {
+  await pool.execute(
+    'UPDATE friends SET status = \'accepted\', updated_at = NOW(3) WHERE (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?)) OR (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?))',
+    [accountId, peerId, peerId, accountId],
+  );
+}
+
+export async function openConversation(pool: Pool, a: string, b: string): Promise<string> {
+  const [rows] = await pool.execute(
+    `SELECT BIN_TO_UUID(c.conversation_id) AS conversation_id FROM conversations c
+       JOIN conversation_members m1 ON m1.conversation_id = c.conversation_id AND m1.account_id = UUID_TO_BIN(?)
+       JOIN conversation_members m2 ON m2.conversation_id = c.conversation_id AND m2.account_id = UUID_TO_BIN(?)
+      WHERE c.chat_type = 'cloud' LIMIT 1`,
+    [a, b],
+  );
+  const existing = (rows as Array<{ conversation_id: string }>)[0];
+  if (existing) return existing.conversation_id;
+  const conversationId = randomUUID();
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    await connection.execute('INSERT INTO conversations (conversation_id, chat_type) VALUES (UUID_TO_BIN(?), \'cloud\')', [conversationId]);
+    await connection.execute(
+      'INSERT INTO conversation_members (conversation_id, account_id) VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?)), (UUID_TO_BIN(?), UUID_TO_BIN(?))',
+      [conversationId, a, conversationId, b],
+    );
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback().catch(() => undefined);
+    throw error;
+  } finally {
+    connection.release();
+  }
+  return conversationId;
+}

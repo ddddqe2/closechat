@@ -1,0 +1,133 @@
+/*
+ * Turns CLOSECHAT_HOST and a port into a listening socket, the origin the client is served
+ * from, and a list of addresses another device can really open. An adapter that exists only
+ * inside this machine answers here and times out everywhere else, so it is reported as
+ * local-only and never offered as a LAN address.
+ */
+import { isIP } from 'node:net';
+import { networkInterfaces } from 'node:os';
+
+export interface Adapter {
+  name: string;
+  address: string;
+  family: 'IPv4' | 'IPv6';
+  internal: boolean;
+}
+
+export type Reachability = 'lan' | 'loopback' | 'link-local' | 'virtual';
+
+/** Adapter names Windows and Linux give to host-only or NAT interfaces. */
+const virtualAdapterName = /vEthernet|VMware|VirtualBox|Hyper-V|Loopback|Tailscale|ZeroTier|Docker|WSL|Bluetooth|Npcap|Hamachi|Radmin|^meta$|^tap-|^tun/i;
+
+export function readRequiredEnv(name: string, env: NodeJS.ProcessEnv = process.env): string {
+  const value = env[name]?.trim();
+  if (!value) throw new Error('Missing required environment variable ' + name);
+  return value;
+}
+
+export function readPort(name: string, env: NodeJS.ProcessEnv = process.env): number {
+  const value = Number(readRequiredEnv(name, env));
+  if (!Number.isSafeInteger(value) || value < 1 || value > 65_535) throw new Error('Invalid port in ' + name);
+  return value;
+}
+
+/**
+ * A name may resolve to several families at once, which makes the bound socket depend on
+ * resolver order, so only a literal address is accepted.
+ */
+export function readBindAddress(value: string, name: string): string {
+  if (isIP(value)) return value;
+  throw new Error(name + ' must be an IP address to bind: 127.0.0.1, 0.0.0.0 or ::');
+}
+
+export function readListenerConfig(service: 'chat' | 'admin', development: boolean, env: NodeJS.ProcessEnv = process.env) {
+  const hostKey = service === 'chat' ? 'CLOSECHAT_HOST' : 'CLOSECHAT_ADMIN_HOST';
+  const portKey = 'CLOSECHAT_' + (development ? 'DEV_' : '') + (service === 'chat' ? 'HTTP_PORT' : 'ADMIN_PORT');
+  return { host: readBindAddress(readRequiredEnv(hostKey, env), hostKey), port: readPort(portKey, env) };
+}
+
+export function isWildcard(host: string): boolean {
+  return host === '0.0.0.0' || host === '::';
+}
+
+export function hostForUrl(host: string): string {
+  return host.includes(':') ? '[' + host + ']' : host;
+}
+/** Served origin. Production takes its own from CLOSECHAT_PUBLIC_URL. */
+export function originFor(host: string, port: number): string {
+  return new URL('http://' + hostForUrl(host) + ':' + port).origin;
+}
+export function classifyAdapter(adapter: Adapter): Reachability {
+  const address = adapter.address.toLowerCase();
+  if (adapter.internal || address === '::1' || address.startsWith('127.')) return 'loopback';
+  if (adapter.family === 'IPv6' ? /^fe80/.test(address) : address.startsWith('169.254.')) return 'link-local';
+  return virtualAdapterName.test(adapter.name) ? 'virtual' : 'lan';
+}
+
+export function localAdapters(): Adapter[] {
+  const adapters: Adapter[] = [];
+  for (const [name, entries] of Object.entries(networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      adapters.push({
+        name,
+        address: entry.address,
+        family: entry.family === 'IPv6' ? 'IPv6' : 'IPv4',
+        internal: entry.internal,
+      });
+    }
+  }
+  return adapters;
+}
+
+export interface AddressEntry {
+  url: string;
+  adapter: string;
+}
+
+export interface AddressReport {
+  /** Openable from another device on the network. */
+  external: AddressEntry[];
+  /** Answers only on this machine. */
+  loopback: AddressEntry[];
+  /** Bound to this machine alone: another device times out on these. */
+  localOnly: Array<{ address: string; adapter: string }>;
+}
+
+export function describeAddresses(host: string, port: number, path: string, adapters: Adapter[]): AddressReport {
+  const url = (address: string) => 'http://' + hostForUrl(address) + ':' + port + path;
+  const report: AddressReport = { external: [], loopback: [], localOnly: [] };
+  if (!isWildcard(host)) {
+    // A single bound address is the only one the socket answers on, loopback included.
+    const entry = adapters.find(adapter => adapter.address === host);
+    const reach = entry ? classifyAdapter(entry) : 'lan';
+    if (reach === 'virtual') report.localOnly.push({ address: host, adapter: entry?.name ?? 'socket' });
+    else if (reach === 'loopback') report.loopback.push({ url: url(host), adapter: entry?.name ?? 'loopback' });
+    else report.external.push({ url: url(host), adapter: entry?.name ?? 'socket' });
+    return report;
+  }
+  // 0.0.0.0 has no IPv6 socket, so IPv6 addresses would be printed as reachable lies.
+  const servesIpv6 = host === '::';
+  const seen = new Set<string>();
+  for (const adapter of adapters) {
+    const reach = classifyAdapter(adapter);
+    if (reach === 'link-local' || reach === 'loopback') continue;
+    if (adapter.family === 'IPv6' && !servesIpv6) continue;
+    if (seen.has(adapter.address)) continue;
+    seen.add(adapter.address);
+    if (reach === 'virtual') report.localOnly.push({ address: adapter.address, adapter: adapter.name });
+    else report.external.push({ url: url(adapter.address), adapter: adapter.name });
+  }
+  report.external.sort((a, b) => Number(a.url.includes('[')) - Number(b.url.includes('[')));
+  report.loopback.push({ url: url(servesIpv6 ? '::1' : '127.0.0.1'), adapter: 'loopback' });
+  if (servesIpv6) report.loopback.push({ url: url('127.0.0.1'), adapter: 'loopback' });
+  return report;
+}
+
+/**
+ * The one address worth printing: the first reachable LAN address, or loopback when the
+ * listener is local. Other adapters stay unprinted; the report is where they live.
+ */
+export function primaryUrl(host: string, port: number, path: string, adapters: Adapter[]): string {
+  const report = describeAddresses(host, port, path, adapters);
+  return report.external[0]?.url ?? report.loopback[0]?.url ?? '';
+}

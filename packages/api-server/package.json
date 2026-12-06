@@ -5,17 +5,25 @@
   "type": "module",
   "dependencies": {
     "@closechat/shared": "workspace:*",
-    "argon2": "^0.41.1",
-    "mysql2": "^3.14.0",
+    "@closechat/ws-server": "workspace:*",
     "@koa/bodyparser": "^5.1.2",
-    "koa": "^2.16.3",
+    "argon2": "^0.41.1",
     "ioredis": "^5.8.2",
-    "ipaddr.js": "^2.3.0"
+    "ipaddr.js": "^2.3.0",
+    "koa": "^2.16.3",
+    "koa-send": "^5.0.1",
+    "mysql2": "^3.14.0",
+    "pg": "^8.23.1",
+    "sharp": "^0.34.5"
   },
-  "scripts": { "typecheck": "tsc -p tsconfig.json" },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
   "devDependencies": {
     "@types/koa": "^2.15.0",
+    "@types/koa-send": "^4.1.6",
     "@types/node": "^24.0.0",
+    "@types/pg": "^8.23.1",
     "typescript": "^5.8.0"
   }
 }

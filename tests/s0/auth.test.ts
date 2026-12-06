@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createCredentialVerifier, registerAccount } from '../packages/api-server/src/registration.ts';
-import { inspectInvitation, registrationSchema } from '../packages/shared/src/auth.ts';
+import { createCredentialVerifier, registerAccount } from '../../packages/api-server/src/registration.ts';
+import { inspectInvitation, registrationSchema } from '../../packages/shared/src/profile.ts';
 
 const valid = { username: 'Alice-Dev', password: 'correct horse battery staple', confirmation: 'correct horse battery staple', invitationCode: 'invite-code-123456' };
 
 test('normalizes username and rejects unknown registration fields', () => {
-  assert.equal(registrationSchema.parse(valid).username, 'alice-dev');
+  assert.equal(registrationSchema.parse(valid).username, 'Alice-Dev', 'the typed case is preserved');
   assert.equal(registrationSchema.safeParse({ ...valid, isAdmin: true }).success, false);
 });
 
@@ -34,6 +34,14 @@ function registrationFixture(mode: 'valid' | 'expired' | 'credential-failure' | 
   const connection = {
     async beginTransaction() { calls.push('begin'); },
     async execute(sql: string, values: unknown[]) {
+      if (sql.includes('GET_LOCK') || sql.includes('RELEASE_LOCK')) {
+        calls.push(sql.includes('GET_LOCK') ? 'lock-name' : 'unlock-name');
+        return [[{ locked: 1 }]];
+      }
+      if (sql.startsWith('SELECT 1 FROM users')) {
+        calls.push('taken');
+        return [mode === 'duplicate' ? [{ taken: 1 }] : []];
+      }
       if (sql.startsWith('SELECT')) {
         calls.push('lock');
         assert.match(sql, /FOR UPDATE$/);
@@ -42,7 +50,7 @@ function registrationFixture(mode: 'valid' | 'expired' | 'credential-failure' | 
       }
       if (sql.startsWith('INSERT INTO users')) {
         calls.push('user');
-        assert.equal(values[1], 'alice-dev');
+        assert.equal(values[1], 'Alice-Dev');
         if (mode === 'duplicate') throw Object.assign(new Error('duplicate'), { code: 'ER_DUP_ENTRY' });
       } else if (sql.startsWith('INSERT INTO account_credentials')) {
         calls.push('credential');
@@ -66,7 +74,7 @@ test('registration locks the invite, stores an Argon2id hash and commits all wri
   const fixture = registrationFixture('valid');
   const result = await registerAccount(fixture.pool, valid);
   assert.equal(result.ok, true);
-  assert.deepEqual(fixture.calls, ['begin', 'lock', 'user', 'credential', 'consume', 'commit', 'release']);
+  assert.deepEqual(fixture.calls, ['begin', 'lock', 'lock-name', 'taken', 'user', 'credential', 'consume', 'commit', 'unlock-name', 'release']);
   assert.match(fixture.passwords[0] ?? '', /^\$argon2id\$v=19\$m=65536,t=3,p=1\$/);
   const other = registrationFixture('valid');
   await registerAccount(other.pool, valid);
@@ -74,11 +82,13 @@ test('registration locks the invite, stores an Argon2id hash and commits all wri
 });
 
 test('registration rolls back on expired invitation, duplicate name, credential failure and zero-row consumption', async () => {
+  // A name that already exists is rejected before any write, so the duplicate case no
+  // longer reaches the users insert.
   const cases = [
     ['expired', 'invalid_invitation', ['begin', 'lock', 'rollback', 'release']],
-    ['duplicate', 'username_unavailable', ['begin', 'lock', 'user', 'rollback', 'release']],
-    ['credential-failure', 'registration_unavailable', ['begin', 'lock', 'user', 'credential', 'rollback', 'release']],
-    ['no-update', 'registration_unavailable', ['begin', 'lock', 'user', 'credential', 'consume', 'rollback', 'release']],
+    ['duplicate', 'username_unavailable', ['begin', 'lock', 'lock-name', 'taken', 'rollback', 'unlock-name', 'release']],
+    ['credential-failure', 'registration_unavailable', ['begin', 'lock', 'lock-name', 'taken', 'user', 'credential', 'rollback', 'unlock-name', 'release']],
+    ['no-update', 'registration_unavailable', ['begin', 'lock', 'lock-name', 'taken', 'user', 'credential', 'consume', 'rollback', 'unlock-name', 'release']],
   ] as const;
   for (const [mode, code, expected] of cases) {
     const fixture = registrationFixture(mode);
@@ -93,10 +103,11 @@ test('credential verification grants only active, matching accounts', async () =
   let status = 'active';
   const verifyCredentials = await createCredentialVerifier({
     async execute(_sql: string, values: string[]) {
-      return [values[0] === 'alice-dev' ? [{ account_id: 'account-a', status, password_hash: fixture.passwords[0] }] : []];
+      const matches = values[0]?.toLowerCase() === 'alice-dev';
+      return [matches ? [{ account_id: 'account-a', status, password_hash: fixture.passwords[0] }] : []];
     },
   } as unknown as Parameters<typeof createCredentialVerifier>[0]);
-  assert.deepEqual(await verifyCredentials('ALICE-DEV', valid.password), { accountId: 'account-a', username: 'alice-dev' });
+  assert.deepEqual(await verifyCredentials('ALICE-DEV', valid.password), { accountId: 'account-a', username: 'ALICE-DEV' });
   assert.equal(await verifyCredentials('alice-dev', 'wrong password'), null);
   assert.equal(await verifyCredentials('other-dev', valid.password), null);
   status = 'suspended';

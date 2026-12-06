@@ -1,0 +1,322 @@
+/*
+ * Koa application for the administration console: fixed API paths, strict same-origin
+ * writes, HttpOnly session cookie and a single error envelope. The console is served
+ * from its own origin; the chat ingress never mounts these routes.
+ */
+import Koa from 'koa';
+import { bodyParser } from '@koa/bodyparser';
+import { randomUUID } from 'node:crypto';
+import send from 'koa-send';
+import { ADMIN_ACTION_TOKEN_HEADER, ADMIN_API_BASE, ADMIN_EP, ADMIN_REQUEST_HEADER, ADMIN_SESSION_COOKIE } from '@closechat/shared/admin';
+import { AdminError, type AdminService } from './admin-service.ts';
+import type { AdminSessionRecord } from './admin-store.ts';
+import type { DevPage } from '../dev-page.ts';
+
+export interface AdminAppDependencies {
+  service: AdminService;
+  adminPath: string;
+  webRoot?: string;
+  adminOrigin?: string;
+  /** Development only: serves the console UI and its hot reload socket on this listener. */
+  devPage?: () => DevPage | undefined;
+  isProduction: boolean;
+}
+
+interface RouteContext {
+  params: Record<string, string>;
+  body: Record<string, unknown>;
+  session: AdminSessionRecord | null;
+  ctx: Koa.Context;
+}
+
+type Handler = (input: RouteContext) => Promise<void>;
+
+const limitOf = (value: unknown, fallback: number, max: number): number => {
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? Math.min(parsed, max) : fallback;
+};
+const offsetOf = (value: unknown): number => {
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+};
+
+function cookieValue(header: string | undefined, name: string): string {
+  if (!header) return '';
+  for (const part of header.split(';')) {
+    const index = part.indexOf('=');
+    if (index === -1) continue;
+    if (part.slice(0, index).trim() === name) return decodeURIComponent(part.slice(index + 1).trim());
+  }
+  return '';
+}
+
+function sessionCookie(token: string, maxAgeSeconds: number, isProduction: boolean, path: string): string {
+  const parts = [ADMIN_SESSION_COOKIE + '=' + encodeURIComponent(token), 'Path=' + path, 'HttpOnly', 'SameSite=Strict', 'Max-Age=' + maxAgeSeconds];
+  if (isProduction) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function compile(pattern: string): RegExp {
+  return new RegExp('^' + pattern.replace(/:[A-Za-z]+/g, '([^/]+)') + '$');
+}
+
+export function createAdminApp(dependencies: AdminAppDependencies): Koa {
+  const { service, adminPath, webRoot, adminOrigin, devPage, isProduction } = dependencies;
+  const routes: Array<{ method: string; pattern: RegExp; keys: string[]; handler: Handler; session: boolean }> = [];
+  const route = (method: string, path: string, handler: Handler, session = true) => {
+    const keys = [...path.matchAll(/:([A-Za-z]+)/g)].map(match => match[1]!);
+    routes.push({ method, pattern: compile(path), keys, handler, session });
+  };
+
+  const wrap = (handler: (input: RouteContext) => Promise<unknown>): Handler => async (input) => {
+    const data = await handler(input);
+    input.ctx.status = 200;
+    input.ctx.body = { code: 0, message: 'ok', data: data ?? null };
+  };
+
+  route('GET', ADMIN_EP.bootstrapState, wrap(async () => ({ ...(await service.bootstrapState()), time: Date.now() })), false);
+  route('POST', ADMIN_EP.bootstrapRedeem, wrap(async ({ body }) => service.bootstrap({
+    token: body.token, username: body.username, password: body.password,
+    mfa_secret: body.mfa_secret, mfa_code: body.mfa_code,
+  })), false);
+
+  route('POST', ADMIN_EP.login, async ({ ctx, body }) => {
+    const result = await service.login({
+      username: body.username, password: body.password, totp: body.totp, ip: ctx.request.ip,
+    });
+    if ('status' in result) {
+      ctx.status = 428;
+      ctx.body = { code: 'mfa_enrollment_required', message: '需要先绑定二次验证', data: { ticket: result.ticket, server_time: Date.now() } };
+      return;
+    }
+    ctx.set('set-cookie', sessionCookie(result.token, Math.floor(service.sessionTtlMs / 1000), isProduction, adminPath));
+    ctx.body = { code: 0, message: '登录成功', data: { actor: result.actor, expires_at: result.expiresAt } };
+  }, false);
+
+  route('POST', ADMIN_EP.mfaEnroll, async ({ ctx, body }) => {
+    const result = await service.enrollMfa({ ticket: body.ticket, secret: body.secret, code: body.code, ip: ctx.request.ip });
+    ctx.set('set-cookie', sessionCookie(result.token, Math.floor(service.sessionTtlMs / 1000), isProduction, adminPath));
+    ctx.body = { code: 0, message: '二次验证已绑定', data: { actor: result.actor, expires_at: result.expiresAt } };
+  }, false);
+
+  route('POST', ADMIN_EP.logout, async ({ ctx, session }) => {
+    if (session) {
+      const actor = await service.actorFor(session.accountId).catch(() => null);
+      await service.revokeSession(session);
+      if (actor) await service.recordLogout(actor.account_id);
+    }
+    ctx.set('set-cookie', sessionCookie('', 0, isProduction, adminPath));
+    ctx.body = { code: 0, message: '已退出', data: null };
+  });
+
+  route('GET', ADMIN_EP.me, wrap(async ({ session }) => {
+    const actor = await service.actorFor(session!.accountId);
+    return { actor, expires_in_ms: Math.max(0, session!.expiresAt - Date.now()) };
+  }));
+
+  route('POST', ADMIN_EP.reauth, wrap(async ({ session, body }) => {
+    const actor = await service.actorFor(session!.accountId);
+    return service.reauth(actor, { password: body.password, totp: body.totp, action: body.action, target_id: body.target_id });
+  }));
+
+  route('GET', ADMIN_EP.users, wrap(async ({ session, ctx }) => {
+    const actor = await service.actorFor(session!.accountId);
+    const query = typeof ctx.query.query === 'string' ? ctx.query.query.trim().toLowerCase() : '';
+    return service.listUsers(actor, {
+      query: /^[a-z0-9-]{1,39}$/.test(query) ? query : '', limit: limitOf(ctx.query.limit, 20, 100), offset: offsetOf(ctx.query.offset),
+    });
+  }));
+
+  route('POST', ADMIN_EP.users + '/:id/status', wrap(async ({ session, body, params }) => {
+    const actor = await service.actorFor(session!.accountId);
+    await service.setUserStatus(actor, {
+      accountId: params.id!, status: body.status, actionToken: String(body.action_token ?? ''),
+    });
+    return null;
+  }));
+
+  route('GET', ADMIN_EP.invitations, wrap(async ({ session, ctx }) => {
+    const actor = await service.actorFor(session!.accountId);
+    return service.listInvitations(actor, { limit: limitOf(ctx.query.limit, 20, 100), offset: offsetOf(ctx.query.offset) });
+  }));
+
+  route('POST', ADMIN_EP.invitations, wrap(async ({ session, body }) => {
+    const actor = await service.actorFor(session!.accountId);
+    return service.createInvitation(actor, {
+      maxUses: body.max_uses, lifetimeHours: body.lifetime_hours, actionToken: String(body.action_token ?? ''),
+    });
+  }));
+
+  route('POST', ADMIN_EP.invitations + '/:id/revoke', wrap(async ({ session, body, params }) => {
+    const actor = await service.actorFor(session!.accountId);
+    await service.revokeInvitation(actor, { invitationId: params.id!, actionToken: String(body.action_token ?? '') });
+    return null;
+  }));
+
+  route('GET', ADMIN_EP.grants, wrap(async ({ session, ctx }) => {
+    const actor = await service.actorFor(session!.accountId);
+    return service.listGrants(actor, { limit: limitOf(ctx.query.limit, 20, 100), offset: offsetOf(ctx.query.offset) });
+  }));
+
+  route('POST', ADMIN_EP.grants, wrap(async ({ session, body }) => {
+    const actor = await service.actorFor(session!.accountId);
+    return service.createGrant(actor, {
+      username: body.username, role: body.role, expiresInDays: body.expires_in_days,
+      actionToken: String(body.action_token ?? ''),
+    });
+  }));
+
+  route('POST', ADMIN_EP.grants + '/:id/revoke', wrap(async ({ session, body, params }) => {
+    const actor = await service.actorFor(session!.accountId);
+    await service.revokeGrant(actor, { grantId: params.id!, actionToken: String(body.action_token ?? '') });
+    return null;
+  }));
+
+  route('GET', ADMIN_EP.audit, wrap(async ({ session, ctx }) => {
+    const actor = await service.actorFor(session!.accountId);
+    const action = typeof ctx.query.action === 'string' && ctx.query.action.length <= 96 ? ctx.query.action : null;
+    return service.listAudit(actor, { limit: limitOf(ctx.query.limit, 30, 200), offset: offsetOf(ctx.query.offset), action });
+  }));
+
+  route('GET', ADMIN_EP.auditExport, async ({ ctx, session }) => {
+    const actor = await service.actorFor(session!.accountId);
+    const hours = limitOf(ctx.query.since_hours, 168, 24 * 365);
+    const result = await service.exportAudit(actor, { sinceHours: hours });
+    ctx.status = 200;
+    ctx.type = 'application/x-ndjson';
+    ctx.set('content-disposition', 'attachment; filename="closechat-audit.ndjson"');
+    ctx.body = result.lines.join('\n') + (result.lines.length ? '\n' : '');
+  });
+
+  route('POST', ADMIN_EP.rootTransfer, wrap(async ({ session, body }) => {
+    const actor = await service.actorFor(session!.accountId);
+    await service.transferRoot(actor, {
+      targetUsername: body.target_username, confirmation: body.confirmation, actionToken: String(body.action_token ?? ''),
+    });
+    return null;
+  }));
+
+  const app = new Koa();
+  app.proxy = false;
+  app.use(async (ctx, next) => {
+    ctx.state.requestId = randomUUID();
+    ctx.set('x-request-id', ctx.state.requestId);
+    ctx.set('cache-control', 'no-store');
+    ctx.set('x-content-type-options', 'nosniff');
+    ctx.set('referrer-policy', 'no-referrer');
+    try {
+      await next();
+    } catch (error) {
+      if (error instanceof AdminError) {
+        ctx.status = error.status;
+        ctx.body = {
+          code: error.code, message: error.message,
+          data: (error.fields || error.details) ? { ...(error.fields ? { fields: error.fields } : {}), ...error.details } : null,
+          request_id: ctx.state.requestId,
+        };
+        return;
+      }
+      if (error && typeof error === 'object' && 'status' in error && typeof error.status === 'number' && error.status < 500) {
+        ctx.status = error.status;
+        ctx.body = { code: 'invalid_request', message: '请求格式不正确', data: null, request_id: ctx.state.requestId };
+        return;
+      }
+      console.error(new Date().toISOString() + ' [admin] request failed · request_id=' + ctx.state.requestId);
+      ctx.status = 503;
+      ctx.body = { code: 'service_unavailable', message: '管理服务暂时不可用', data: null, request_id: ctx.state.requestId };
+    }
+  });
+
+  const parseJson = bodyParser({ enableTypes: ['json'], jsonLimit: '32kb', jsonStrict: true, encoding: 'utf-8' });
+
+  app.use(async (ctx) => {
+    if (ctx.method === 'GET' && ctx.path === '/health/live') {
+      ctx.body = { code: 0, message: 'ok', data: { status: 'live', service: 'admin', pid: process.pid } };
+      return;
+    }
+    if (ctx.path.startsWith(ADMIN_EP.bootstrapState.split('/bootstrap')[0]!)) {
+      if (ctx.method !== 'GET' && ctx.get(ADMIN_REQUEST_HEADER) !== '1') {
+        ctx.status = 403;
+        ctx.body = { code: 'request_header_required', message: '缺少管理请求标记', data: null, request_id: ctx.state.requestId };
+        return;
+      }
+      if (ctx.method !== 'GET') {
+        const origin = ctx.get('origin');
+        const host = ctx.get('host');
+        const allowed = new Set([adminOrigin, host ? 'http://' + host : '', host ? 'https://' + host : ''].filter(Boolean) as string[]);
+        if (origin && !allowed.has(origin)) {
+          ctx.status = 403;
+          ctx.body = { code: 'origin_rejected', message: '来源不被接受', data: null, request_id: ctx.state.requestId };
+          return;
+        }
+        if (!ctx.is('application/json')) {
+          ctx.status = 415;
+          ctx.body = { code: 'unsupported_media_type', message: '需要 application/json', data: null, request_id: ctx.state.requestId };
+          return;
+        }
+        await parseJson(ctx, async () => {});
+      }
+      const match = routes.find(entry => entry.method === ctx.method && entry.pattern.test(ctx.path));
+      if (!match) {
+        ctx.status = 404;
+        ctx.body = { code: 'not_found', message: '接口不存在', data: null, request_id: ctx.state.requestId };
+        return;
+      }
+      const params: Record<string, string> = {};
+      const values = match.pattern.exec(ctx.path) ?? [];
+      match.keys.forEach((key, index) => { params[key] = decodeURIComponent(values[index + 1] ?? ''); });
+      let session: AdminSessionRecord | null = null;
+      if (match.session) {
+        const token = cookieValue(ctx.get('cookie'), ADMIN_SESSION_COOKIE);
+        session = await service.readSession(token);
+        if (!session) {
+          ctx.status = 401;
+          ctx.body = { code: 'admin_session_required', message: '管理会话已失效，请重新登录', data: null, request_id: ctx.state.requestId };
+          return;
+        }
+        // The row slides on every request; the cookie must slide with it or the browser
+        // drops a session the server still considers active.
+        ctx.set('set-cookie', sessionCookie(token, Math.floor(service.sessionTtlMs / 1000), isProduction, adminPath));
+      }
+      const body = (ctx.request.body ?? {}) as Record<string, unknown>;
+      await match.handler({ ctx, params, body, session });
+      return;
+    }
+    if (devPage && (ctx.method === 'GET' || ctx.method === 'HEAD') && !ctx.path.startsWith(ADMIN_API_BASE)) {
+      const page = devPage();
+      if (page) {
+        ctx.respond = false;
+        const handled = await new Promise<boolean>((done) => {
+          let settled = false;
+          const finish = (value: boolean) => { if (!settled) { settled = true; done(value); } };
+          ctx.res.once('finish', () => finish(true));
+          ctx.res.once('close', () => finish(true));
+          page.handler(ctx.req, ctx.res, () => finish(false));
+        });
+        if (handled) return;
+        ctx.respond = true;
+      }
+    }
+    if (webRoot && (ctx.method === 'GET' || ctx.method === 'HEAD') && (ctx.path === '/' || ctx.path === adminPath || ctx.path.startsWith(adminPath + '/'))) {
+      if (ctx.path === '/') { ctx.redirect(adminPath + '/'); return; }
+      const relative = ctx.path.slice(adminPath.length).replace(/^\//, '');
+      if (relative === '' || relative === 'index.html') {
+        await send(ctx, 'admin.html', { root: webRoot });
+        return;
+      }
+      if (relative.includes('.')) {
+        await send(ctx, relative, { root: webRoot });
+        return;
+      }
+      await send(ctx, 'admin.html', { root: webRoot });
+      return;
+    }
+    if ((ctx.method === 'GET' || ctx.method === 'HEAD') && webRoot && ctx.path.startsWith('/assets/')) {
+      await send(ctx, ctx.path.slice(1), { root: webRoot });
+      return;
+    }
+    ctx.status = 404;
+    ctx.body = { code: 'not_found', message: 'Not found', data: null, request_id: ctx.state.requestId };
+  });
+  return app;
+}

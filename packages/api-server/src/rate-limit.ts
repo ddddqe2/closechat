@@ -1,10 +1,19 @@
 /*
- * Reserves registration attempts against shared Redis budgets. Client addresses
- * and invitation codes only contribute to keyed digests, never to stored values.
+ * Redis-backed admission budgets for registration, profile lookup and admin login.
+ * Counters are keyed by an HMAC of the source network and subject so Redis never holds
+ * raw addresses or usernames, and a failed Redis call is reported to the caller to fail closed.
  */
 import { createHmac } from 'node:crypto';
 import { Redis } from 'ioredis';
 import ipaddr from 'ipaddr.js';
+
+export type RateLimitDecision = { allowed: true } | { allowed: false; retryAfterSeconds: number };
+
+export interface Budget {
+  global: number;
+  source: number;
+  pair: number;
+}
 
 const consumeScript = [
   'local retry = 0',
@@ -21,7 +30,13 @@ const consumeScript = [
   'return 0',
 ].join('\n');
 
-export type RateLimitDecision = { allowed: true } | { allowed: false; retryAfterSeconds: number };
+const budgets = {
+  registration: { global: 120, source: 12, pair: 5 },
+  lookup: { global: 600, source: 60, pair: 20 },
+  adminLogin: { global: 60, source: 10, pair: 5 },
+} as const;
+
+export type AdmissionScope = keyof typeof budgets;
 
 export function createAdmissionRedis(url: string): Redis {
   if (!['redis:', 'rediss:'].includes(new URL(url).protocol)) throw new Error('Invalid Redis scheme');
@@ -35,26 +50,65 @@ export function createAdmissionRedis(url: string): Redis {
   });
 }
 
-export class RegistrationRateLimiter {
+export class AdmissionLimiter {
   private readonly key: Buffer;
-  private readonly scope: string;
 
-  constructor(private readonly redis: Pick<Redis, 'eval'>, secret: string, prefix: string) {
+  private readonly prefix: string;
+
+  private readonly redis: Pick<Redis, 'eval'>;
+
+  constructor(redis: Pick<Redis, 'eval'>, secret: string, prefix: string) {
+    this.redis = redis;
     this.key = Buffer.from(secret, 'base64url');
     if (this.key.byteLength !== 32 || this.key.toString('base64url') !== secret) {
-      throw new Error('Registration rate-limit secret must encode exactly 32 bytes in base64url');
+      throw new Error('Admission secret must encode exactly 32 bytes in base64url');
     }
     if (!/^[a-zA-Z0-9:_-]{1,64}$/.test(prefix)) throw new Error('Invalid Redis namespace');
-    this.scope = prefix + '{auth.register}:';
+    this.prefix = prefix;
   }
 
-  async consume(remoteAddress: string, inviteCode: string): Promise<RateLimitDecision> {
+  registration(remoteAddress: string, inviteCode: string): Promise<RateLimitDecision> {
+    return this.consume('registration', remoteAddress, inviteCode);
+  }
+
+  lookup(remoteAddress: string, username: string): Promise<RateLimitDecision> {
+    return this.consume('lookup', remoteAddress, username);
+  }
+
+  adminLogin(remoteAddress: string, username: string): Promise<RateLimitDecision> {
+    return this.consume('adminLogin', remoteAddress, username);
+  }
+
+  /**
+   * Renames allowed per account per rolling day. Pass consume=false to read the remaining
+   * budget without spending it, which is what the settings screen needs.
+   */
+  async usernameChange(accountId: string, consume = true): Promise<{ allowed: boolean; remaining: number }> {
+    const key = this.prefix + '{username}:' + this.digest('username', 'account', accountId);
+    const script = [
+      'local used = tonumber(redis.call("GET", KEYS[1]) or "0")',
+      'if ARGV[2] == "1" then',
+      '  if used >= tonumber(ARGV[3]) then return {used, 0} end',
+      '  used = redis.call("INCR", KEYS[1])',
+      '  if used == 1 then redis.call("PEXPIRE", KEYS[1], ARGV[1]) end',
+      'end',
+      'return {used, 1}',
+    ].join('\n');
+    const reply = await this.redis.eval(script, 1, key, 24 * 60 * 60 * 1000, consume ? '1' : '0', '3');
+    const used = Number((reply as number[])[0]);
+    if (!Number.isSafeInteger(used)) throw new Error('Invalid Redis budget reply');
+    return { allowed: used <= 3, remaining: Math.max(0, 3 - used) };
+  }
+
+  private async consume(scope: AdmissionScope, remoteAddress: string, subjectValue: string): Promise<RateLimitDecision> {
     const address = ipaddr.process(remoteAddress);
     const network = address.kind() === 'ipv6' ? address.toByteArray().slice(0, 8).join('.') : address.toString();
-    const source = this.digest('source', network);
-    const pair = this.digest('pair', network, inviteCode);
-    const reply = await this.redis.eval(consumeScript, 3, this.scope + 'global', this.scope + 'source:' + source,
-      this.scope + 'pair:' + pair, 120, 12, 5, 60_000);
+    const budget: Budget = budgets[scope];
+    const namespace = this.prefix + '{' + scope + '}:';
+    const source = this.digest(scope, 'source', network);
+    const pair = this.digest(scope, 'pair', network, subjectValue);
+    const reply = await this.redis.eval(consumeScript, 3, namespace + 'global', namespace + 'source:' + source,
+      namespace + 'pair:' + pair, budget.global, budget.source, budget.pair, 60_000);
     if (typeof reply !== 'number' || !Number.isSafeInteger(reply) || reply < 0 || reply > 60_000) {
       throw new Error('Invalid Redis admission result');
     }

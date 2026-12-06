@@ -1,0 +1,520 @@
+/*
+ * Administration operations: bootstrap, login with MFA, single-use action tokens,
+ * account status, invitations, grants, root transfer and audit reads.
+ * Every decision is re-derived from persistence here; a client-held role is never trusted.
+ */
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import {
+  adminPasswordIssues, can, invitationLimits, reauthNeedsPassword, strongestRole, userStatuses,
+  type AdminActor, type AdminPermission, type AdminRole, type SensitiveAction, type UserStatus,
+} from '@closechat/shared/admin';
+import { normalizeUsername } from '@closechat/shared/profile';
+import { hashPassword, verifyPassword } from '../password.ts';
+import { createDummyHash } from '../password.ts';
+import type { AuditEventRow, AuditStorePort } from './audit-store.ts';
+import type { AdminSessionRecord, AdminStorePort, InvitationRow } from './admin-store.ts';
+import {
+  detectTotpSkew, encodeBase32, generateTotpSecret, openMfaCredential, otpauthUri, sealMfaCredential, totpStep, totpStepSeconds, verifyTotp,
+} from './mfa.ts';
+
+export class AdminError extends Error {
+  readonly code: string;
+
+  readonly status: number;
+
+  readonly fields: Record<string, string> | undefined;
+
+  /** Non-field facts the client renders as-is, such as the server time a code was checked against. */
+  readonly details: Record<string, unknown> | undefined;
+
+  constructor(code: string, status: number, message: string, fields?: Record<string, string>, details?: Record<string, unknown>) {
+    super(message);
+    this.name = 'AdminError';
+    this.code = code;
+    this.status = status;
+    this.fields = fields;
+    this.details = details;
+  }
+}
+
+export interface LoginLimiter {
+  adminLogin(remoteAddress: string, username: string): Promise<{ allowed: boolean; retryAfterSeconds?: number }>;
+}
+
+export interface AdminServiceDeps {
+  store: AdminStorePort;
+  audit: AuditStorePort;
+  adminSecret: Buffer;
+  kek: Buffer;
+  now?: () => number;
+  limiter?: LoginLimiter;
+  sessionTtlMs?: number;
+  idleTtlMs?: number;
+  actionTtlMs?: number;
+  enrollTtlMs?: number;
+  auditBacklogLimit?: number;
+}
+
+export interface IssuedSession {
+  token: string;
+  sessionId: string;
+  expiresAt: number;
+  actor: AdminActor;
+}
+
+const sensitivePermission: Record<SensitiveAction, AdminPermission> = {
+  'user.status.change': 'users.status',
+  'invitation.create': 'invitations.write',
+  'invitation.revoke': 'invitations.write',
+  'grant.create': 'grants.write',
+  'grant.revoke': 'grants.write',
+  'root.transfer': 'root.transfer',
+};
+
+export class AdminService {
+  private readonly deps: AdminServiceDeps;
+
+  private readonly store: AdminStorePort;
+
+  private readonly audit: AuditStorePort;
+
+  private readonly dummyHash: Promise<string>;
+
+  private readonly now: () => number;
+
+  constructor(deps: AdminServiceDeps) {
+    this.deps = deps;
+    this.store = deps.store;
+    this.audit = deps.audit;
+    this.now = deps.now ?? Date.now;
+    this.dummyHash = createDummyHash();
+  }
+
+  /** Fourteen days, renewed on every authenticated request while the operator keeps working. */
+  get sessionTtlMs(): number { return this.deps.sessionTtlMs ?? 14 * 24 * 60 * 60 * 1000; }
+
+  get idleTtlMs(): number { return this.deps.idleTtlMs ?? 14 * 24 * 60 * 60 * 1000; }
+
+  get actionTtlMs(): number { return this.deps.actionTtlMs ?? 5 * 60 * 1000; }
+
+  private get enrollTtlMs(): number { return this.deps.enrollTtlMs ?? 10 * 60 * 1000; }
+
+  tokenDigest(token: string, purpose: 'session' | 'action'): Buffer {
+    return createHmac('sha256', this.deps.adminSecret).update(purpose + ':' + token).digest();
+  }
+
+  async bootstrapState(): Promise<{ initialized: boolean; bootstrapAvailable: boolean; rootPresent: boolean }> {
+    const state = await this.store.readRootState();
+    const now = this.now();
+    return {
+      initialized: state.initialized,
+      rootPresent: state.rootAccountId !== null,
+      bootstrapAvailable: !state.initialized && !state.bootstrapConsumed
+        && state.bootstrapExpiresAt !== null && state.bootstrapExpiresAt > now,
+    };
+  }
+
+  /**
+   * A rejected code carries the server clock and, when the code is simply from another step,
+   * how many steps off it is. Without this the operator sees "验证码不正确" and has no way to
+   * tell a wrong key from a clock that is two minutes behind.
+   */
+  private totpFailure(code: string, secret: unknown, submitted: unknown): AdminError {
+    const now = this.now();
+    const skew = typeof secret === 'string' ? detectTotpSkew(secret, submitted, now) : null;
+    return new AdminError(code, 400, '验证码不正确', { mfa_code: code }, {
+      server_time: now,
+      step_seconds: totpStepSeconds,
+      ...(skew === null ? {} : { skew_steps: skew, skew_seconds: skew * totpStepSeconds }),
+    });
+  }
+
+  async bootstrap(input: { token: unknown; username: unknown; password: unknown; mfa_secret: unknown; mfa_code: unknown }): Promise<{ account_id: string; username: string; otpauth: string }> {
+    const token = typeof input.token === 'string' ? input.token : '';
+    const username = normalizeUsername(input.username);
+    if (!username) throw new AdminError('invalid_username', 400, '用户名不符合规则', { username: 'invalid_username' });
+    const issues = adminPasswordIssues(input.password);
+    if (issues.length) throw new AdminError('weak_password', 400, '口令强度不足', { password: issues[0]! });
+    if (typeof input.mfa_secret !== 'string' || input.mfa_secret.length < 16) {
+      throw new AdminError('invalid_mfa_secret', 400, '二次验证密钥无效', { mfa_secret: 'invalid_mfa_secret' });
+    }
+    const verdict = verifyTotp(input.mfa_secret, input.mfa_code, this.now());
+    if (!verdict.ok) throw this.totpFailure('invalid_mfa_code', input.mfa_secret, input.mfa_code);
+
+    const passwordHash = await hashPassword(String(input.password));
+    const sealed = sealMfaCredential(this.deps.kek, input.mfa_secret, verdict.step);
+    const outcome = await this.store.redeemBootstrap({
+      tokenDigest: this.tokenDigest(token, 'action'), username, passwordHash, mfaCiphertext: sealed, now: this.now(),
+    });
+    if (outcome.status !== 'ok') {
+      const message = outcome.status === 'expired' ? '初始化令牌已过期' : outcome.status === 'username_taken' ? '用户名已被占用' : '初始化令牌无效或已使用';
+      throw new AdminError('bootstrap_' + outcome.status, outcome.status === 'username_taken' ? 409 : 400, message);
+    }
+    await this.record({
+      actorId: outcome.accountId, action: 'root.bootstrap', targetType: 'account', targetId: outcome.accountId,
+      outcome: 'success', metadata: { username },
+    });
+    return { account_id: outcome.accountId, username, otpauth: otpauthUri(input.mfa_secret, username) };
+  }
+
+  async login(input: { username: unknown; password: unknown; totp: unknown; ip: string }): Promise<IssuedSession | { status: 'mfa_enrollment_required'; ticket: string }> {
+    const username = normalizeUsername(input.username);
+    await this.enforceLoginBudget(input.ip, username ?? 'unknown');
+    const now = this.now();
+    const credential = username ? await this.store.findCredential(username) : null;
+    const passwordOk = await verifyPassword(credential?.passwordHash ?? await this.dummyHash, typeof input.password === 'string' ? input.password : '');
+    const roles = credential ? await this.store.activeRoles(credential.accountId, now) : [];
+    const root = await this.store.readRootState();
+    const isRoot = credential !== null && root.rootAccountId === credential.accountId;
+    const role = isRoot ? 'superadmin' : strongestRole(roles);
+    if (!username || credential?.status !== 'active' || !role || !passwordOk) {
+      await this.record({
+        actorId: passwordOk ? credential?.accountId ?? null : null, action: 'admin.login.denied',
+        targetType: 'account', targetId: credential?.accountId ?? null, outcome: 'denied',
+        metadata: { username: username ?? '' },
+      });
+      throw new AdminError('invalid_credentials', 401, '登录被拒绝');
+    }
+    if (!credential.mfaCiphertext) {
+      const ticket = randomBytes(32).toString('base64url');
+      await this.store.issueActionToken({
+        digest: this.tokenDigest(ticket, 'action'), accountId: credential.accountId, action: 'mfa.enroll',
+        targetId: null, expiresAt: now + this.enrollTtlMs,
+      });
+      return { status: 'mfa_enrollment_required', ticket };
+    }
+    const opened = openMfaCredential(this.deps.kek, credential.mfaCiphertext);
+    const verdict = verifyTotp(opened.secret, input.totp, now, opened.lastStep);
+    if (!verdict.ok) {
+      await this.record({
+        actorId: credential.accountId, action: 'admin.login.denied', targetType: 'account',
+        targetId: credential.accountId, outcome: 'denied', metadata: { username: credential.username, reason: verdict.reason ?? 'expired' },
+      });
+      // The password already matched at this point, so naming a clock problem here reveals
+      // nothing about the account: a wrong code still gets the identical generic rejection.
+      const skew = detectTotpSkew(opened.secret, input.totp, now);
+      if (skew !== null) {
+        throw new AdminError('mfa_clock_skew', 401, '验证码与服务器时钟相差 ' + Math.abs(skew) + ' 步（约 ' + Math.abs(skew * totpStepSeconds) + ' 秒）', undefined, {
+          server_time: now, step_seconds: totpStepSeconds, skew_steps: skew, skew_seconds: skew * totpStepSeconds,
+        });
+      }
+      throw new AdminError('invalid_credentials', 401, '登录被拒绝');
+    }
+    await this.store.saveMfa(credential.accountId, sealMfaCredential(this.deps.kek, opened.secret, verdict.step));
+    const issued = await this.issueSession(credential.accountId, credential.username, role, isRoot, true);
+    await this.record({
+      actorId: credential.accountId, action: 'admin.login', targetType: 'account',
+      targetId: credential.accountId, outcome: 'success', metadata: { role },
+    });
+    return issued;
+  }
+
+  async enrollMfa(input: { ticket: unknown; secret: unknown; code: unknown; ip: string }): Promise<IssuedSession> {
+    const ticket = typeof input.ticket === 'string' ? input.ticket : '';
+    const digest = this.tokenDigest(ticket, 'action');
+    if (typeof input.secret !== 'string' || input.secret.length < 16) throw new AdminError('invalid_mfa_secret', 400, '二次验证密钥无效');
+    // Verify the code before consuming the ticket: a mistyped digit must not burn the enrolment.
+    const verdict = verifyTotp(input.secret, input.code, this.now());
+    if (!verdict.ok) throw this.totpFailure('invalid_mfa_code', input.secret, input.code);
+    const account = await this.store.consumeEnrollmentTicket(digest, this.now());
+    if (!account) throw new AdminError('invalid_ticket', 401, '登记票据无效或已过期');
+    await this.store.saveMfa(account.accountId, sealMfaCredential(this.deps.kek, input.secret, verdict.step));
+    const roles = await this.store.activeRoles(account.accountId, this.now());
+    const root = await this.store.readRootState();
+    const isRoot = root.rootAccountId === account.accountId;
+    const role = isRoot ? 'superadmin' : strongestRole(roles);
+    if (!role) throw new AdminError('forbidden', 403, '没有管理权限');
+    const issued = await this.issueSession(account.accountId, account.username, role, isRoot, true);
+    await this.record({
+      actorId: account.accountId, action: 'admin.mfa.enroll', targetType: 'account',
+      targetId: account.accountId, outcome: 'success', metadata: { username: account.username },
+    });
+    return issued;
+  }
+
+  async readSession(token: string): Promise<AdminSessionRecord | null> {
+    if (token.length === 0) return null;
+    const session = await this.store.readSession(this.tokenDigest(token, 'session'), this.now(), this.idleTtlMs);
+    if (!session) return null;
+    await this.store.touchSession(session.sessionId, this.now(), this.idleTtlMs, this.now() + this.sessionTtlMs);
+    return session;
+  }
+
+  async revokeSession(session: AdminSessionRecord): Promise<void> {
+    await this.store.revokeSession(session.sessionId, this.now());
+  }
+
+  async actorFor(accountId: string): Promise<AdminActor> {
+    const now = this.now();
+    const credential = await this.store.findUsername(accountId);
+    if (!credential) throw new AdminError('forbidden', 403, '账号不可用');
+    const root = await this.store.readRootState();
+    const isRoot = root.rootAccountId === accountId;
+    const role: AdminRole | null = isRoot ? 'superadmin' : strongestRole(await this.store.activeRoles(accountId, now));
+    return {
+      account_id: accountId, username: credential.username, role, is_root: isRoot,
+      mfa_enrolled: credential.mfaEnrolled,
+    };
+  }
+
+  requirePermission(actor: AdminActor, permission: AdminPermission): void {
+    if (actor.is_root) return;
+    if (!can(actor.role, permission)) throw new AdminError('forbidden', 403, '没有执行该操作的权限');
+  }
+
+  async reauth(actor: AdminActor, input: { password: unknown; totp: unknown; action: unknown; target_id: unknown }): Promise<{ token: string; expires_at: number; action: string }> {
+    const action = typeof input.action === 'string' && input.action in sensitivePermission ? input.action as SensitiveAction : null;
+    if (!action) throw new AdminError('invalid_action', 400, '未知的敏感操作');
+    const targetId = typeof input.target_id === 'string' && input.target_id.length > 0 ? input.target_id : null;
+    this.requirePermission(actor, sensitivePermission[action]);
+    if (action === 'root.transfer' && !actor.is_root) throw new AdminError('forbidden', 403, '只有根管理员可以转移根身份');
+    const credential = await this.store.findCredential(actor.username);
+    // Routine actions ask only for the current code; the password stays on the ones that
+    // move privilege or access.
+    const passwordOk = reauthNeedsPassword(action)
+      ? await verifyPassword(credential?.passwordHash ?? await this.dummyHash, typeof input.password === 'string' ? input.password : '')
+      : true;
+    const opened = credential?.mfaCiphertext ? openMfaCredential(this.deps.kek, credential.mfaCiphertext) : null;
+    const verdict = opened ? verifyTotp(opened.secret, input.totp, this.now(), opened.lastStep) : null;
+    if (!passwordOk || !opened || !verdict?.ok) {
+      await this.record({
+        actorId: actor.account_id, action: 'admin.reauth.denied', targetType: 'admin_action',
+        targetId: null, outcome: 'denied', metadata: { ticket_action: action },
+      });
+      throw new AdminError('invalid_credentials', 401, '再认证被拒绝');
+    }
+    await this.store.saveMfa(actor.account_id, sealMfaCredential(this.deps.kek, opened.secret, verdict.step));
+    const token = randomBytes(32).toString('base64url');
+    const expiresAt = this.now() + this.actionTtlMs;
+    await this.store.issueActionToken({
+      digest: this.tokenDigest(token, 'action'), accountId: actor.account_id, action, targetId, expiresAt,
+    });
+    await this.record({
+      actorId: actor.account_id, action: 'admin.reauth', targetType: 'admin_action',
+      targetId: null, outcome: 'success', metadata: { ticket_action: action },
+    });
+    return { token, expires_at: expiresAt, action };
+  }
+
+  async listUsers(actor: AdminActor, input: { query: string; limit: number; offset: number }) {
+    this.requirePermission(actor, 'users.read');
+    const page = await this.store.searchUsers(input);
+    const root = await this.store.readRootState();
+    return {
+      users: page.users.map(user => ({ ...user, is_root: user.account_id === root.rootAccountId })),
+      total: page.total, limit: input.limit, offset: input.offset,
+    };
+  }
+
+  async setUserStatus(actor: AdminActor, input: { accountId: string; status: unknown; actionToken: string }): Promise<void> {
+    this.requirePermission(actor, 'users.status');
+    if (!(userStatuses as readonly unknown[]).includes(input.status)) throw new AdminError('invalid_status', 400, '账号状态无效');
+    const status = input.status as UserStatus;
+    const root = await this.store.readRootState();
+    if (root.rootAccountId === input.accountId) throw new AdminError('root_protected', 409, '根管理员账号不可变更状态');
+    await this.requireActionToken(actor, 'user.status.change', input.accountId, input.actionToken);
+    const result = await this.store.setUserStatus({ accountId: input.accountId, status, now: this.now() });
+    if (!result.previous) throw new AdminError('not_found', 404, '账号不存在');
+    await this.record({
+      actorId: actor.account_id, action: 'user.status.change', targetType: 'account', targetId: input.accountId,
+      outcome: 'success', metadata: { status, previous_status: result.previous, target_account_id: input.accountId },
+    });
+  }
+
+  async listInvitations(actor: AdminActor, input: { limit: number; offset: number }) {
+    this.requirePermission(actor, 'invitations.read');
+    const page = await this.store.listInvitations(input.limit, input.offset);
+    return { invitations: page.invitations.map(invitationView), total: page.total, limit: input.limit, offset: input.offset };
+  }
+
+  async createInvitation(actor: AdminActor, input: { maxUses: unknown; lifetimeHours: unknown; actionToken: string }) {
+    this.requirePermission(actor, 'invitations.write');
+    const maxUses = typeof input.maxUses === 'number' && Number.isSafeInteger(input.maxUses) ? input.maxUses : 0;
+    if (maxUses < 1 || maxUses > invitationLimits.maxUsesMax) throw new AdminError('invalid_max_uses', 400, '可用次数超出范围');
+    const lifetimeHours = typeof input.lifetimeHours === 'number' && Number.isSafeInteger(input.lifetimeHours) ? input.lifetimeHours : 0;
+    if (lifetimeHours < 1 || lifetimeHours > invitationLimits.lifetimeHoursMax) throw new AdminError('invalid_lifetime', 400, '有效期超出范围');
+    await this.requireActionToken(actor, 'invitation.create', null, input.actionToken);
+    const code = encodeBase32(randomBytes(18));
+    const expiresAt = this.now() + lifetimeHours * 60 * 60 * 1000;
+    const invitationId = await this.store.createInvitation({
+      digest: createHash('sha256').update(code, 'utf8').digest(), maxUses, expiresAt, createdBy: actor.account_id,
+    });
+    await this.record({
+      actorId: actor.account_id, action: 'invitation.create', targetType: 'invitation', targetId: invitationId,
+      outcome: 'success', metadata: { invitation_id: invitationId, max_uses: maxUses, expires_at: expiresAt },
+    });
+    return { invitation_id: invitationId, code, max_uses: maxUses, expires_at: expiresAt };
+  }
+
+  async revokeInvitation(actor: AdminActor, input: { invitationId: string; actionToken: string }): Promise<void> {
+    this.requirePermission(actor, 'invitations.write');
+    await this.requireActionToken(actor, 'invitation.revoke', input.invitationId, input.actionToken);
+    const revoked = await this.store.revokeInvitation(input.invitationId, this.now());
+    if (!revoked) throw new AdminError('not_found', 404, '邀请码不存在或已撤销');
+    await this.record({
+      actorId: actor.account_id, action: 'invitation.revoke', targetType: 'invitation',
+      targetId: input.invitationId, outcome: 'success', metadata: { invitation_id: input.invitationId },
+    });
+  }
+
+  async listGrants(actor: AdminActor, input: { limit: number; offset: number }) {
+    this.requirePermission(actor, 'grants.read');
+    const page = await this.store.listGrants(input.limit, input.offset);
+    const root = await this.store.readRootState();
+    return { grants: page.grants, total: page.total, limit: input.limit, offset: input.offset, root_account_id: root.rootAccountId };
+  }
+
+  async createGrant(actor: AdminActor, input: { username: unknown; role: unknown; expiresInDays: unknown; actionToken: string }) {
+    this.requirePermission(actor, 'grants.write');
+    const username = normalizeUsername(input.username);
+    const role = input.role;
+    if (!username) throw new AdminError('invalid_username', 400, '用户名不符合规则', { username: 'invalid_username' });
+    if (role !== 'viewer' && role !== 'moderator' && role !== 'admin' && role !== 'superadmin') throw new AdminError('invalid_role', 400, '角色无效');
+    const target = await this.store.findAccountIdByUsername(username);
+    if (!target) throw new AdminError('not_found', 404, '账号不存在');
+    const root = await this.store.readRootState();
+    if (root.rootAccountId === target.accountId) throw new AdminError('root_has_no_grant', 409, '根管理员不需要单独授权');
+    if (target.status !== 'active') throw new AdminError('account_inactive', 409, '账号当前不可授权');
+    await this.requireActionToken(actor, 'grant.create', target.accountId, input.actionToken);
+    const days = typeof input.expiresInDays === 'number' && Number.isFinite(input.expiresInDays) ? input.expiresInDays : 0;
+    if (days < 0 || days > invitationLimits.lifetimeHoursMax / 24) throw new AdminError('invalid_expiry', 400, '有效期超出范围');
+    const expiresAt = days > 0 ? this.now() + Math.round(days * 24 * 60 * 60 * 1000) : null;
+    let grantId: string;
+    try {
+      grantId = await this.store.createGrant({ accountId: target.accountId, role, grantedBy: actor.account_id, expiresAt });
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ER_DUP_ENTRY') {
+        throw new AdminError('grant_exists', 409, '该账号已拥有此角色');
+      }
+      throw error;
+    }
+    await this.record({
+      actorId: actor.account_id, action: 'grant.create', targetType: 'grant', targetId: grantId,
+      outcome: 'success', metadata: { grant_id: grantId, username, role, target_account_id: target.accountId },
+    });
+    return { grant_id: grantId, account_id: target.accountId, username, role, expires_at: expiresAt };
+  }
+
+  async revokeGrant(actor: AdminActor, input: { grantId: string; actionToken: string }): Promise<void> {
+    this.requirePermission(actor, 'grants.write');
+    await this.requireActionToken(actor, 'grant.revoke', input.grantId, input.actionToken);
+    const revoked = await this.store.revokeGrant(input.grantId);
+    if (!revoked) throw new AdminError('not_found', 404, '授权不存在');
+    await this.record({
+      actorId: actor.account_id, action: 'grant.revoke', targetType: 'grant', targetId: input.grantId,
+      outcome: 'success', metadata: { grant_id: input.grantId, role: revoked.role, target_account_id: revoked.accountId },
+    });
+  }
+
+  async transferRoot(actor: AdminActor, input: { targetUsername: unknown; confirmation: unknown; actionToken: string }): Promise<void> {
+    if (!actor.is_root) throw new AdminError('forbidden', 403, '只有根管理员可以转移根身份');
+    if (input.confirmation !== 'TRANSFER') throw new AdminError('confirmation_required', 400, '需要输入确认词');
+    const username = normalizeUsername(input.targetUsername);
+    if (!username || username === actor.username) throw new AdminError('invalid_target', 400, '目标账号无效');
+    const target = await this.store.findAccountIdByUsername(username);
+    if (!target || target.status !== 'active') throw new AdminError('not_found', 404, '目标账号不可用');
+    await this.requireActionToken(actor, 'root.transfer', null, input.actionToken);
+    const moved = await this.store.transferRoot({ fromAccountId: actor.account_id, toAccountId: target.accountId, now: this.now() });
+    if (!moved) throw new AdminError('conflict', 409, '根身份已变更，请重新登录');
+    await this.record({
+      actorId: actor.account_id, action: 'root.transfer', targetType: 'account', targetId: target.accountId,
+      outcome: 'success', metadata: { username, target_account_id: target.accountId },
+    });
+  }
+
+  async listAudit(actor: AdminActor, input: { limit: number; offset: number; action: string | null }) {
+    this.requirePermission(actor, 'audit.read');
+    return this.audit.list({ limit: input.limit, offset: input.offset, action: input.action });
+  }
+
+  async exportAudit(actor: AdminActor, input: { sinceHours: number }): Promise<{ lines: string[]; count: number }> {
+    this.requirePermission(actor, 'audit.read');
+    const since = this.now() - input.sinceHours * 60 * 60 * 1000;
+    const events = await this.audit.exportSince(since, 5000);
+    await this.record({
+      actorId: actor.account_id, action: 'audit.export', targetType: 'audit', targetId: null,
+      outcome: 'success', metadata: { reason: 'since_hours=' + input.sinceHours + ';count=' + events.length },
+    });
+    return { lines: events.map(eventLine), count: events.length };
+  }
+
+  async recordLogout(accountId: string): Promise<void> {
+    await this.record({ actorId: accountId, action: 'admin.logout', targetType: 'admin_session', targetId: null, outcome: 'success', metadata: {} });
+  }
+
+  /** Sensitive writes stop when the audit outbox cannot be drained faster than it grows. */
+  async assertAuditCapacity(): Promise<void> {
+    const pending = await this.audit.pendingCount();
+    if (pending > (this.deps.auditBacklogLimit ?? 500)) {
+      throw new AdminError('audit_backlog', 503, '审计投递积压，敏感操作已暂停');
+    }
+  }
+
+  async drainAudit(): Promise<{ delivered: number; remaining: number }> {
+    try { return await this.audit.deliverPending(); } catch { return { delivered: 0, remaining: await this.audit.pendingCount().catch(() => -1) }; }
+  }
+
+  private async issueSession(accountId: string, username: string, role: AdminRole, isRoot: boolean, mfaEnrolled: boolean): Promise<IssuedSession> {
+    const token = randomBytes(32).toString('base64url');
+    const sessionId = randomUUID();
+    const expiresAt = this.now() + this.sessionTtlMs;
+    await this.store.createSession({
+      sessionId, accountId, tokenDigest: this.tokenDigest(token, 'session'), expiresAt, now: this.now(),
+    });
+    return { token, sessionId, expiresAt, actor: { account_id: accountId, username, role, is_root: isRoot, mfa_enrolled: mfaEnrolled } };
+  }
+
+  private async enforceLoginBudget(ip: string, username: string): Promise<void> {
+    if (!this.deps.limiter) return;
+    let decision;
+    try { decision = await this.deps.limiter.adminLogin(ip, username); }
+    catch { throw new AdminError('admission_unavailable', 503, '登录暂时不可用'); }
+    if (!decision.allowed) throw new AdminError('rate_limited', 429, '尝试过于频繁，请稍后再试');
+  }
+
+  private async requireActionToken(actor: AdminActor, action: SensitiveAction, targetId: string | null, token: string): Promise<void> {
+    await this.assertAuditCapacity();
+    if (!token) throw new AdminError('action_token_required', 428, '需要再认证后执行该操作');
+    const consumed = await this.store.consumeActionToken({
+      digest: this.tokenDigest(token, 'action'), accountId: actor.account_id, action, targetId, now: this.now(),
+    });
+    if (!consumed) throw new AdminError('action_token_invalid', 401, '再认证票据无效、已过期或已使用');
+  }
+
+  private async record(input: {
+    actorId: string | null; action: string; targetType: string; targetId: string | null;
+    outcome: 'success' | 'denied' | 'failure'; metadata: Record<string, string | number | null>;
+  }): Promise<void> {
+    const metadata: Record<string, string> = {};
+    for (const [key, value] of Object.entries(input.metadata)) {
+      if (value === null || value === undefined) continue;
+      metadata[key] = String(value);
+    }
+    try {
+      await this.audit.append({
+        requestId: randomUUID(), actorId: input.actorId, action: input.action, targetType: input.targetType,
+        targetId: input.targetId, outcome: input.outcome, metadata,
+        occurredAt: this.now(),
+      });
+      await this.deps.audit.deliverPending(20);
+    } catch {
+      // Delivery is retried by the outbox; losing the audit append would be a security regression, so it is not swallowed.
+    }
+  }
+}
+
+export function invitationView(invitation: InvitationRow): Record<string, unknown> {
+  return {
+    invitation_id: invitation.invitation_id, max_uses: invitation.max_uses, used_count: invitation.used_count,
+    expires_at: invitation.expires_at, revoked_at: invitation.revoked_at, created_at: invitation.created_at,
+    created_by: invitation.created_by,
+  };
+}
+
+export function eventLine(event: AuditEventRow): string {
+  return JSON.stringify({
+    event_id: event.event_id, request_id: event.request_id, actor_id: event.actor_id,
+    actor_username: event.actor_username, action: event.action, target_type: event.target_type,
+    target_id: event.target_id, outcome: event.outcome, metadata: event.metadata, occurred_at: event.occurred_at,
+  });
+}

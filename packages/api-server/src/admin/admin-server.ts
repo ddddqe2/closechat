@@ -1,0 +1,154 @@
+/*
+ * Boots the administration application on its own listener and origin. The process
+ * checks the business and audit schemas, stages a one-time bootstrap token and keeps
+ * the audit outbox draining; it never loads chat, message or handshake modules.
+ */
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { dirname, join } from 'node:path';
+import { bootstrapFile, secretsFile } from '../local-paths.ts';
+import { createServer } from 'node:http';
+import { mysqlPool, resolveDatabaseTargets } from '../database.ts';
+import { loadEnvironment, workspaceRoot } from '../config.ts';
+import { databaseSchema } from '../schema.ts';
+import { planSchema } from '../schema-reconcile.ts';
+import { readMySqlSchema } from '../schema-cli.ts';
+import { createAdmissionRedis, AdmissionLimiter } from '../rate-limit.ts';
+import { AdminStore } from './admin-store.ts';
+import { AuditStore } from './audit-store.ts';
+import { AdminService } from './admin-service.ts';
+import { createAdminApp } from './admin-app.ts';
+import { startDevPage } from '../dev-page.ts';
+import type { DevPage } from '../dev-page.ts';
+import { log } from '../log.ts';
+import { hostForUrl, readListenerConfig, readRequiredEnv } from '../listener.ts';
+
+async function main(): Promise<void> {
+  loadEnvironment();
+  // The console may be bound to any interface; keeping it off the public internet is a
+  // deployment decision (separate port, firewall, TLS proxy), not a hard rule in code.
+  const development = process.env.NODE_ENV === 'development';
+  const { host, port: listenPort } = readListenerConfig('admin', development);
+
+  const adminPath = readRequiredEnv('CLOSECHAT_ADMIN_PATH');
+  const adminOrigin = development ? undefined : readRequiredEnv('CLOSECHAT_ADMIN_URL');
+  if (adminOrigin && !adminOrigin.startsWith('https://')) throw new Error('Production admin URL requires HTTPS');
+  // dev:build keeps the development settings but serves the built tree.
+  const serveBuilt = !development || process.env.CLOSECHAT_DEV_SERVE_BUILT === '1';
+  const webRoot = serveBuilt
+    ? (process.env.CLOSECHAT_ADMIN_WEB_ROOT?.trim() || join(workspaceRoot, 'packages', 'frontend', 'dist-admin'))
+    : undefined;
+
+  const targets = resolveDatabaseTargets(process.env, false, ['business', 'audit']);
+  if (targets.some(target => target.client !== 'mysql')) throw new Error('管理端运行需要 MySQL 仓储');
+  const business = mysqlPool(targets[0]!, 8);
+  const audit = mysqlPool(targets[1]!, 4);
+
+  const checked: string[] = [];
+  let schemaVersion = '';
+  for (const [role, target, pool] of [['business', targets[0]!, business], ['audit', targets[1]!, audit]] as const) {
+    if (target.client !== 'mysql') throw new Error('Invalid runtime database dialect');
+    const connection = await pool.getConnection();
+    try {
+      const [rows] = await connection.query('SELECT DATABASE() AS name, VERSION() AS version');
+      const info = (rows as Array<{ name: string; version: string }>)[0];
+      if (!info || info.name !== target.name) throw new Error('Unexpected database for ' + role);
+      const plan = planSchema('mysql', databaseSchema[role], await readMySqlSchema(connection, target.name));
+      if (plan.actions.length || plan.blockers.length) throw new Error('Database schema requires review: ' + role + ' · run pnpm db:plan');
+      checked.push(role + '=' + info.name + '@' + target.host + ':' + target.port);
+      schemaVersion = info.version;
+    } finally {
+      connection.release();
+    }
+  }
+  log('db', '← 结构一致', { target: checked.join(' · '), version: schemaVersion });
+
+  const adminSecret = Buffer.from(readRequiredEnv('CLOSECHAT_ADMIN_SECRET'), 'base64url');
+  if (adminSecret.length !== 32 || adminSecret.toString('base64url') !== readRequiredEnv('CLOSECHAT_ADMIN_SECRET')) {
+    throw new Error('CLOSECHAT_ADMIN_SECRET must encode exactly 32 bytes in base64url');
+  }
+  const kek = Buffer.from(readRequiredEnv('CLOSECHAT_KEK_KEY'), 'base64url');
+  if (kek.length !== 32) throw new Error('CLOSECHAT_KEK_KEY must decode to 32 bytes');
+
+  const redis = createAdmissionRedis(readRequiredEnv('CLOSECHAT_REDIS_URL'));
+  const limiter = new AdmissionLimiter(redis, readRequiredEnv('CLOSECHAT_RATE_LIMIT_HMAC_KEY'), readRequiredEnv('CLOSECHAT_REDIS_PREFIX'));
+  const store = new AdminStore(business);
+  const auditStore = new AuditStore(business, audit);
+  const service = new AdminService({
+    store, audit: auditStore, adminSecret, kek,
+    limiter: { adminLogin: (address, username) => limiter.adminLogin(address, username) },
+    auditBacklogLimit: 500,
+  });
+
+  await store.ensureRootRow();
+  const state = await store.readRootState();
+  if (!state.initialized) {
+    const token = randomBytes(32).toString('base64url');
+    const expiresAt = Date.now() + 60 * 60 * 1000;
+    const staged = await store.stageBootstrapToken(service.tokenDigest(token, 'action'), expiresAt);
+    if (staged) {
+      const file = bootstrapFile;
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, 'CloseChat 管理端初始化令牌（一次性，60 分钟内有效）\n' + token + '\n过期时间：' + new Date(expiresAt).toISOString() + '\n', { mode: 0o600 });
+      chmodSync(file, 0o600);
+      log('admin', '已生成一次性初始化令牌', { expires: new Date(expiresAt).toISOString(), file });
+      console.log('  bootstrap-token: ' + token);
+    }
+  }
+
+  await redis.connect();
+  await redis.ping();
+  log('redis', '← 连接正常', { address: new URL(readRequiredEnv('CLOSECHAT_REDIS_URL')).host });
+
+  const devPage: { current?: DevPage } = {};
+  const app = createAdminApp({
+    service, adminPath, isProduction: !development,
+    ...(webRoot ? { webRoot } : {}),
+    ...(adminOrigin ? { adminOrigin } : {}),
+    devPage: () => devPage.current,
+  });
+  const server = createServer({ requestTimeout: 30_000, headersTimeout: 15_000 }, app.callback());
+  if (!serveBuilt) {
+    devPage.current = await startDevPage({
+      workspaceRoot,
+      frontendRoot: join(workspaceRoot, 'packages', 'frontend'),
+      entry: 'admin.html',
+      configFile: join(workspaceRoot, 'packages', 'frontend', 'vite.admin.config.ts'),
+      server,
+      port: listenPort,
+    });
+  }
+  await once(server.listen(listenPort, host), 'listening');
+  log('boot', '管理 ↑', { address: hostForUrl(host) + ':' + listenPort, pid: process.pid, path: adminPath, page: serveBuilt ? 'built' : 'dev' });
+
+
+  const drainTimer = setInterval(() => { void service.drainAudit(); }, 5000);
+  const sweepTimer = setInterval(() => {
+    void store.dropExpiredActionTokens(Date.now()).catch(() => undefined);
+  }, 60_000);
+  drainTimer.unref?.();
+  sweepTimer.unref?.();
+  void service.drainAudit();
+
+  let stopping = false;
+  const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    clearInterval(drainTimer);
+    clearInterval(sweepTimer);
+    await service.drainAudit().catch(() => undefined);
+    await devPage.current?.close().catch(() => undefined);
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    redis.disconnect();
+    await Promise.allSettled([business.end(), audit.end()]);
+  };
+  const signal = () => { void stop().catch(() => { process.exitCode = 1; }); };
+  process.once('SIGINT', signal);
+  process.once('SIGTERM', signal);
+}
+
+main().catch((error) => {
+  log('error', '管理端启动失败', { reason: error instanceof Error ? error.message : 'unknown error' });
+  process.exitCode = 1;
+});

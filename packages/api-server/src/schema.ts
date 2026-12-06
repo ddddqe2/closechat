@@ -1,0 +1,224 @@
+/*
+ * Declares schema ownership and table invariants for each database role.
+ * The reconciler consumes these definitions without touching application data.
+ */
+export type DatabaseRole = 'business' | 'keys' | 'audit';
+export interface TableDefinition {
+  name: string;
+  columns: Record<string, string>;
+  constraints: readonly string[];
+}
+
+export const databaseSchema: Record<DatabaseRole, readonly TableDefinition[]> = {
+  business: [
+    { name: 'users', columns: {
+      account_id: "BINARY(16) NOT NULL",
+      username: "VARCHAR(39) CHARACTER SET ascii COLLATE ascii_bin NOT NULL",
+      nickname: "VARCHAR(48) NOT NULL",
+      bio: "VARCHAR(280) NOT NULL DEFAULT ''",
+      avatar_base64: "MEDIUMTEXT NULL",
+      joined_at: "DATETIME(3) NOT NULL",
+      status: "ENUM('active', 'suspended', 'closed') NOT NULL DEFAULT 'active'",
+      profile_visibility: "ENUM('public', 'friends', 'self') NOT NULL DEFAULT 'friends'",
+      nickname_visibility: "ENUM('public', 'friends', 'self') NOT NULL DEFAULT 'friends'",
+      bio_visibility: "ENUM('public', 'friends', 'self') NOT NULL DEFAULT 'self'",
+      joined_at_visibility: "ENUM('public', 'friends', 'self') NOT NULL DEFAULT 'self'",
+      searchable: "BOOLEAN NOT NULL DEFAULT TRUE",
+      shares_presence: "BOOLEAN NOT NULL DEFAULT FALSE",
+      created_at: "DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+      updated_at: "DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)",
+    }, constraints: [
+      "PRIMARY KEY (account_id)",
+      "UNIQUE KEY accounts_username_unique (username)",
+      "KEY accounts_status_joined (status, joined_at)",
+    ] },
+    { name: 'invitations', columns: {
+      invitation_id: "BINARY(16) NOT NULL",
+      code_digest: "BINARY(32) NOT NULL",
+      max_uses: "INT UNSIGNED NOT NULL",
+      used_count: "INT UNSIGNED NOT NULL DEFAULT 0",
+      expires_at: "DATETIME(3) NULL",
+      revoked_at: "DATETIME(3) NULL",
+      created_by: "BINARY(16) NOT NULL",
+      created_at: "DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+    }, constraints: [
+      "PRIMARY KEY (invitation_id)",
+      "UNIQUE KEY invitations_code_digest_unique (code_digest)",
+      "KEY invitations_expiry (expires_at, revoked_at)",
+      "CONSTRAINT invitations_remaining_check CHECK (max_uses > 0 AND used_count <= max_uses)",
+    ] },
+    { name: 'account_credentials', columns: {
+      account_id: "BINARY(16) NOT NULL",
+      password_hash: "VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL",
+    }, constraints: [
+      "PRIMARY KEY (account_id)",
+      "CONSTRAINT account_credentials_user_fk FOREIGN KEY (account_id) REFERENCES users (account_id)",
+    ] },
+    { name: 'devices', columns: {
+      device_id: "BINARY(16) NOT NULL",
+      account_id: "BINARY(16) NOT NULL",
+      label: "VARCHAR(128) NOT NULL",
+      created_at: "DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+      revoked_at: "DATETIME(3) NULL",
+    }, constraints: [
+      "PRIMARY KEY (device_id)",
+      "UNIQUE KEY devices_owner (account_id, device_id)",
+      "CONSTRAINT devices_owner_fk FOREIGN KEY (account_id) REFERENCES users (account_id)",
+    ] },
+    { name: 'chat_refresh_sessions', columns: {
+      session_id: "BINARY(16) NOT NULL",
+      account_id: "BINARY(16) NOT NULL",
+      device_id: "BINARY(16) NOT NULL",
+      refresh_digest: "BINARY(32) NOT NULL",
+      created_at: "DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+      expires_at: "DATETIME(3) NOT NULL",
+      rotated_at: "DATETIME(3) NULL",
+      revoked_at: "DATETIME(3) NULL",
+    }, constraints: [
+      "PRIMARY KEY (session_id)",
+      "UNIQUE KEY refresh_digest_unique (refresh_digest)",
+      "CONSTRAINT refresh_device_owner_fk FOREIGN KEY (account_id, device_id) REFERENCES devices (account_id, device_id)",
+    ] },
+    { name: 'chat_refresh_consumed', columns: {
+      session_id: 'BINARY(16) NOT NULL', refresh_digest: 'BINARY(32) NOT NULL',
+      consumed_at: 'DATETIME(3) NOT NULL',
+    }, constraints: ['PRIMARY KEY (session_id, refresh_digest)', 'CONSTRAINT refresh_consumed_session_fk FOREIGN KEY (session_id) REFERENCES chat_refresh_sessions (session_id) ON DELETE CASCADE'] },
+    { name: 'conversations', columns: {
+      conversation_id: "BINARY(16) NOT NULL",
+      chat_type: "ENUM('cloud', 'secret') NOT NULL DEFAULT 'cloud'",
+      seq: "BIGINT UNSIGNED NOT NULL DEFAULT 0",
+      created_at: "DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+    }, constraints: [
+      "PRIMARY KEY (conversation_id)",
+    ] },
+    { name: 'conversation_members', columns: {
+      conversation_id: "BINARY(16) NOT NULL",
+      account_id: "BINARY(16) NOT NULL",
+      joined_at: "DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+    }, constraints: [
+      "PRIMARY KEY (conversation_id, account_id)",
+      "KEY conversation_members_account (account_id)",
+      "CONSTRAINT conversation_members_conversation_fk FOREIGN KEY (conversation_id) REFERENCES conversations (conversation_id)",
+      "CONSTRAINT conversation_members_account_fk FOREIGN KEY (account_id) REFERENCES users (account_id)",
+    ] },
+    { name: 'friends', columns: {
+      account_id: "BINARY(16) NOT NULL",
+      friend_id: "BINARY(16) NOT NULL",
+      status: "ENUM('pending', 'accepted', 'removed') NOT NULL",
+      requested_by: "BINARY(16) NOT NULL",
+      updated_at: "DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+    }, constraints: [
+      "PRIMARY KEY (account_id, friend_id)",
+      "KEY friends_status (account_id, status)",
+      "CONSTRAINT friends_account_fk FOREIGN KEY (account_id) REFERENCES users (account_id)",
+      "CONSTRAINT friends_friend_fk FOREIGN KEY (friend_id) REFERENCES users (account_id)",
+    ] },
+    { name: 'messages', columns: {
+      conversation_id: "BINARY(16) NOT NULL",
+      seq: "BIGINT UNSIGNED NOT NULL",
+      message_id: "BINARY(16) NOT NULL",
+      sender_account_id: "BINARY(16) NOT NULL",
+      sender_device_id: "BINARY(16) NOT NULL",
+      client_msg_id: "VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL",
+      chat_type: "ENUM('cloud', 'secret') NOT NULL DEFAULT 'cloud'",
+      body_ciphertext: "MEDIUMBLOB NOT NULL",
+      key_version: "SMALLINT UNSIGNED NOT NULL",
+      created_at: "DATETIME(3) NOT NULL",
+    }, constraints: [
+      "PRIMARY KEY (conversation_id, seq)",
+      "UNIQUE KEY messages_id (message_id)",
+      "UNIQUE KEY messages_client_idempotency (sender_device_id, client_msg_id)",
+      "KEY messages_created (conversation_id, created_at)",
+      "CONSTRAINT messages_conversation_fk FOREIGN KEY (conversation_id) REFERENCES conversations (conversation_id)",
+      "CONSTRAINT messages_sender_fk FOREIGN KEY (sender_account_id) REFERENCES users (account_id)",
+    ] },
+    { name: 'message_deliveries', columns: {
+      device_id: "BINARY(16) NOT NULL",
+      conversation_id: "BINARY(16) NOT NULL",
+      seq: "BIGINT UNSIGNED NOT NULL",
+      queued_at: "DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+      delivered_at: "DATETIME(3) NULL",
+    }, constraints: [
+      "PRIMARY KEY (device_id, conversation_id, seq)",
+      "KEY message_deliveries_pending (device_id, delivered_at)",
+      "CONSTRAINT message_deliveries_conversation_fk FOREIGN KEY (conversation_id, seq) REFERENCES messages (conversation_id, seq)",
+    ] },
+    { name: 'conversation_reads', columns: {
+      account_id: "BINARY(16) NOT NULL",
+      conversation_id: "BINARY(16) NOT NULL",
+      last_seq: "BIGINT UNSIGNED NOT NULL DEFAULT 0",
+      updated_at: "DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)",
+    }, constraints: [
+      "PRIMARY KEY (account_id, conversation_id)",
+      "CONSTRAINT conversation_reads_member_fk FOREIGN KEY (conversation_id, account_id) REFERENCES conversation_members (conversation_id, account_id)",
+    ] },
+    { name: 'admin_grants', columns: {
+      grant_id: "BINARY(16) NOT NULL", account_id: "BINARY(16) NOT NULL",
+      role: "ENUM('viewer', 'moderator', 'admin', 'superadmin') NOT NULL",
+      granted_by: "BINARY(16) NOT NULL", granted_at: "DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)", expires_at: 'DATETIME(3) NULL',
+    }, constraints: ['PRIMARY KEY (grant_id)', 'UNIQUE KEY admin_grants_account_role (account_id, role)', 'KEY admin_grants_active (account_id, expires_at)', 'CONSTRAINT admin_grants_account_fk FOREIGN KEY (account_id) REFERENCES users (account_id)', 'CONSTRAINT admin_grants_actor_fk FOREIGN KEY (granted_by) REFERENCES users (account_id)'] },
+    { name: 'admin_sessions', columns: {
+      session_id: 'BINARY(16) NOT NULL', account_id: 'BINARY(16) NOT NULL', token_digest: 'BINARY(32) NOT NULL',
+      created_at: 'DATETIME(3) NOT NULL', last_seen_at: 'DATETIME(3) NOT NULL', expires_at: 'DATETIME(3) NOT NULL', revoked_at: 'DATETIME(3) NULL',
+    }, constraints: ['PRIMARY KEY (session_id)', 'UNIQUE KEY admin_sessions_token_unique (token_digest)', 'KEY admin_sessions_account (account_id, revoked_at)', 'CONSTRAINT admin_sessions_account_fk FOREIGN KEY (account_id) REFERENCES users (account_id)'] },
+    { name: 'admin_root_state', columns: {
+      root_slot: 'TINYINT UNSIGNED NOT NULL', account_id: 'BINARY(16) NULL', bootstrap_digest: 'BINARY(32) NULL',
+      bootstrap_expires_at: 'DATETIME(3) NULL', bootstrap_consumed_at: 'DATETIME(3) NULL', initialized_at: 'DATETIME(3) NULL',
+      mfa_required: 'BOOLEAN NOT NULL DEFAULT TRUE', root_version: 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+    }, constraints: ['PRIMARY KEY (root_slot)', 'CONSTRAINT admin_root_slot_singleton CHECK (root_slot = 1)', 'CONSTRAINT admin_root_account_fk FOREIGN KEY (account_id) REFERENCES users (account_id)'] },
+    { name: 'admin_mfa_credentials', columns: {
+      account_id: 'BINARY(16) NOT NULL', credential_ciphertext: 'VARBINARY(2048) NOT NULL', key_version: 'SMALLINT UNSIGNED NOT NULL', enrolled_at: 'DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)',
+    }, constraints: ['PRIMARY KEY (account_id)', 'CONSTRAINT admin_mfa_account_fk FOREIGN KEY (account_id) REFERENCES users (account_id)'] },
+    { name: 'admin_action_tokens', columns: {
+      token_digest: 'BINARY(32) NOT NULL', account_id: 'BINARY(16) NOT NULL', action: 'VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin NOT NULL',
+      target_id: 'BINARY(16) NULL', expires_at: 'DATETIME(3) NOT NULL', consumed_at: 'DATETIME(3) NULL',
+    }, constraints: ['PRIMARY KEY (token_digest)', 'KEY admin_action_token_expiry (expires_at, consumed_at)', 'CONSTRAINT admin_action_token_account_fk FOREIGN KEY (account_id) REFERENCES users (account_id)'] },
+    { name: 'audit_outbox', columns: {
+      event_id: 'BINARY(16) NOT NULL', request_id: 'BINARY(16) NOT NULL', actor_id: 'BINARY(16) NULL', action: 'VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin NOT NULL',
+      target_type: 'VARCHAR(48) CHARACTER SET ascii COLLATE ascii_bin NOT NULL', target_id: 'BINARY(16) NULL',
+      outcome: "ENUM('success', 'denied', 'failure') NOT NULL", metadata: 'JSON NOT NULL', occurred_at: 'DATETIME(3) NOT NULL',
+      delivered_at: 'DATETIME(3) NULL', attempt_count: 'INT UNSIGNED NOT NULL DEFAULT 0',
+    }, constraints: ['PRIMARY KEY (event_id)', 'UNIQUE KEY audit_outbox_request_action (request_id, action)', 'KEY audit_outbox_pending (delivered_at, occurred_at)'] },
+  ],
+  audit: [
+    { name: 'admin_audit_events', columns: {
+      event_id: "BINARY(16) NOT NULL",
+      request_id: "BINARY(16) NOT NULL",
+      actor_id: "BINARY(16) NULL",
+      action: "VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin NOT NULL",
+      target_type: "VARCHAR(48) CHARACTER SET ascii COLLATE ascii_bin NOT NULL",
+      target_id: "BINARY(16) NULL",
+      outcome: "ENUM('success', 'denied', 'failure') NOT NULL",
+      metadata: "JSON NOT NULL",
+      occurred_at: "DATETIME(3) NOT NULL",
+      stored_at: "DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+    }, constraints: [
+      "PRIMARY KEY (event_id)",
+      "UNIQUE KEY audit_request_action_unique (request_id, action)",
+      "KEY audit_actor_time (actor_id, occurred_at)",
+      "KEY audit_action_time (action, occurred_at)",
+    ] },
+  ],
+  keys: [
+    { name: 'device_auth_keys', columns: {
+      device_id: "BINARY(16) NOT NULL",
+      key_version: "SMALLINT UNSIGNED NOT NULL",
+      auth_key_id: "BINARY(8) NOT NULL",
+      sealed_key: "VARBINARY(512) NOT NULL",
+      created_at: "DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+      retired_at: "DATETIME(3) NULL",
+    }, constraints: [
+      "PRIMARY KEY (device_id, key_version)",
+      "UNIQUE KEY device_auth_key_id (auth_key_id)",
+    ] },
+    { name: 'account_message_keys', columns: {
+      account_id: "BINARY(16) NOT NULL",
+      key_version: "SMALLINT UNSIGNED NOT NULL",
+      wrapped_key: "VARBINARY(512) NOT NULL",
+      created_at: "DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+      retired_at: "DATETIME(3) NULL",
+    }, constraints: [
+      "PRIMARY KEY (account_id, key_version)",
+    ] },
+  ],
+};

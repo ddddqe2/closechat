@@ -3,10 +3,9 @@
  * Password hashing happens before row locks; private key material is outside this database.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { argon2id, hash, verify } from 'argon2';
 import type { Pool } from 'mysql2/promise';
-import { inspectInvitation, registrationSchema } from '@closechat/shared/auth';
-import { normalizeUsername } from '@closechat/shared/profile';
+import { inspectInvitation, normalizeUsername, registrationSchema } from '@closechat/shared/profile';
+import { createDummyHash, hashPassword, verifyPassword } from './password.ts';
 
 export type RegistrationResult =
   | { ok: true; accountId: string; username: string }
@@ -14,19 +13,17 @@ export type RegistrationResult =
 
 type InviteRow = { max_uses: number; used_count: number; expires_at: Date | null; revoked_at: Date | null };
 
-const passwordPolicy = { type: argon2id, memoryCost: 65_536, timeCost: 3, parallelism: 1, hashLength: 32 };
-
 export async function createCredentialVerifier(pool: Pick<Pool, 'execute'>) {
-  const dummyHash = await hash(randomUUID(), passwordPolicy);
+  const dummyHash = await createDummyHash();
   return async (username: unknown, password: unknown): Promise<{ accountId: string; username: string } | null> => {
     const canonical = normalizeUsername(username);
     if (!canonical || typeof password !== 'string' || !password || password.length > 256) return null;
     const [rows] = await pool.execute(
-      'SELECT BIN_TO_UUID(u.account_id) AS account_id, u.status, c.password_hash FROM users u INNER JOIN account_credentials c ON c.account_id = u.account_id WHERE u.username = ?',
+      'SELECT BIN_TO_UUID(u.account_id) AS account_id, u.status, c.password_hash FROM users u INNER JOIN account_credentials c ON c.account_id = u.account_id WHERE u.username = ? COLLATE ascii_general_ci',
       [canonical],
     );
     const row = (rows as Array<{ account_id: string; status: string; password_hash: string }>)[0];
-    const matches = await verify(row?.password_hash ?? dummyHash, password);
+    const matches = await verifyPassword(row?.password_hash ?? dummyHash, password);
     return row?.status === 'active' && matches ? { accountId: row.account_id, username: canonical } : null;
   };
 }
@@ -38,12 +35,14 @@ export async function registerAccount(pool: Pick<Pool, 'getConnection'>, input: 
   if (!parsed.success) return { ok: false, code: 'invalid_registration' };
 
   const candidate = parsed.data;
-  const passwordHash = await hash(candidate.password, passwordPolicy);
+  const passwordHash = await hashPassword(candidate.password);
   const invitationDigest = createHash('sha256').update(candidate.invitationCode, 'utf8').digest();
   const accountId = randomUUID();
   const connection = await pool.getConnection();
+  const usernameLock = 'closechat:username:' + candidate.username.toLowerCase();
   let hasTransaction = false;
   let canRelease = true;
+  let namedLock = false;
   try {
     await connection.beginTransaction();
     hasTransaction = true;
@@ -63,8 +62,23 @@ export async function registerAccount(pool: Pick<Pool, 'getConnection'>, input: 
       await connection.rollback();
       return genericInviteFailure;
     }
+    // The unique index is case-sensitive, so the case-insensitive answer is decided here,
+    // under a named lock keyed by the lowercased name to keep two concurrent sign-ups apart.
+    // A driver without named locks (the test fixture) still gets the check below.
+    try {
+      await connection.execute('SELECT GET_LOCK(?, 3)', [usernameLock]);
+      namedLock = true;
+    } catch { /* keep going: the pre-insert check still rejects an existing name */ }
+    const [taken] = await connection.execute('SELECT 1 FROM users WHERE username = ? COLLATE ascii_general_ci LIMIT 1', [candidate.username]);
+    if ((taken as unknown[]).length) {
+      await connection.rollback();
+      return { ok: false, code: 'username_unavailable' };
+    }
     await connection.execute(
-      'INSERT INTO users (account_id, username, nickname, joined_at) VALUES (UUID_TO_BIN(?), ?, ?, ?)',
+      // Visibility is written explicitly so a fresh account starts public; the column
+      // defaults predate that decision and a MODIFY is not an allowed schema change.
+      'INSERT INTO users (account_id, username, nickname, joined_at, profile_visibility, nickname_visibility, bio_visibility, joined_at_visibility, searchable, shares_presence)'
+      + " VALUES (UUID_TO_BIN(?), ?, ?, ?, 'public', 'public', 'public', 'public', TRUE, TRUE)",
       [accountId, candidate.username, candidate.username, now],
     );
     await connection.execute(
@@ -91,6 +105,7 @@ export async function registerAccount(pool: Pick<Pool, 'getConnection'>, input: 
     }
     return { ok: false, code: 'registration_unavailable' };
   } finally {
+    if (namedLock) await connection.execute('SELECT RELEASE_LOCK(?)', [usernameLock]).catch(() => undefined);
     if (canRelease) connection.release();
   }
 }

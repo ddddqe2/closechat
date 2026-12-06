@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict';
+import { runSchemaCommand } from '../src/schema-cli.ts';
+import { linkSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+
+import { resolveDatabaseTargets } from '../src/database.ts';
+import { databaseSchema } from '../src/schema.ts';
+import { planSchema } from '../src/schema-reconcile.ts';
+import type { TableDefinition } from '../src/schema.ts';
+
+
+
+test('schema ownership stays separate across renderers', () => {
+  for (const client of ['mysql', 'postgresql', 'sqlite'] as const) {
+    const business = planSchema(client, databaseSchema.business, new Map());
+    const keys = planSchema(client, databaseSchema.keys, new Map());
+    const audit = planSchema(client, databaseSchema.audit, new Map());
+    assert.ok(business.actions.some(action => action.table === 'devices'));
+    assert.ok(business.actions.some(action => action.table === 'chat_refresh_sessions'));
+    assert.ok(!business.actions.some(action => action.table === 'device_auth_keys' || action.table === 'account_message_keys'));
+    assert.ok(keys.actions.some(action => action.table === 'device_auth_keys'));
+    assert.ok(audit.actions.every(action => action.table === 'admin_audit_events'));
+    for (const action of [...business.actions, ...keys.actions, ...audit.actions]) {
+      assert.match(action.sql, /^CREATE (?:TABLE|(?:UNIQUE )?INDEX) /);
+    }
+  }
+});
+
+test('incremental planner keeps existing rows and flags unsafe additions', () => {
+  const table: TableDefinition = { name: 'items', columns: {
+    id: 'INT NOT NULL', memo: 'VARCHAR(30) NULL', visible: 'BOOLEAN NOT NULL DEFAULT TRUE', account: 'BINARY(16) NOT NULL',
+  }, constraints: ['PRIMARY KEY (id)'] };
+  const snapshot = new Map([['items', { columns: new Map([['id', { type: 'int', required: true }]]), engine: 'InnoDB', primary: ['id'], uniques: [], constraints: new Set<string>() }]]);
+  const plan = planSchema('mysql', [table], snapshot);
+  assert.equal(plan.blockers.length, 1);
+  assert.match(plan.blockers[0]!, /account.*backfill/);
+  assert.equal(plan.actions.length, 2);
+  for (const action of plan.actions) assert.match(action.sql, /^ALTER TABLE .* ADD COLUMN /);
+});
+
+test('configuration rejects shared role databases unless the single layout is chosen', () => {
+  const env = {
+    CLOSECHAT_DB_CLIENT: 'sqlite', CLOSECHAT_DB_SQLITE_FILE: './one.db',
+    CLOSECHAT_KEY_DB_CLIENT: 'sqlite', CLOSECHAT_KEY_DB_SQLITE_FILE: './one.db',
+    CLOSECHAT_AUDIT_DB_CLIENT: 'sqlite', CLOSECHAT_AUDIT_DB_SQLITE_FILE: './three.db',
+  };
+  assert.throws(() => resolveDatabaseTargets(env), /不同数据库/);
+  const single = resolveDatabaseTargets({ ...env, CLOSECHAT_DB_LAYOUT: 'single' }, false, ['business', 'keys']);
+  assert.equal(single.length, 2);
+  assert.equal(single[0]!.client === 'sqlite' && single[0]!.file, single[1]!.client === 'sqlite' && single[1]!.file);
+});
+
+test('schema commands fall back to the deployment account instead of demanding a second one', () => {
+  const operator = resolveDatabaseTargets({
+    CLOSECHAT_DB_MYSQL_HOST: '127.0.0.1', CLOSECHAT_DB_MYSQL_PORT: '3306',
+    CLOSECHAT_DB_MYSQL_USER: 'runtime', CLOSECHAT_DB_MYSQL_PASSWORD: 'fixture',
+  }, true, ['business']);
+  assert.equal(operator[0]!.client === 'mysql' && operator[0]!.user, 'runtime');
+  assert.equal(operator[0]!.client === 'mysql' && operator[0]!.password, 'fixture');
+});
+
+test('SQLite CLI plans read-only and syncs reviewed changes on populated stores', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'closechat-schema-'));
+  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+    CLOSECHAT_DB_CLIENT: 'sqlite', CLOSECHAT_DB_SQLITE_FILE: join(cwd, 'business.db'),
+    CLOSECHAT_KEY_DB_CLIENT: 'sqlite', CLOSECHAT_KEY_DB_SQLITE_FILE: join(cwd, 'keys.db'),
+    CLOSECHAT_AUDIT_DB_CLIENT: 'sqlite', CLOSECHAT_AUDIT_DB_SQLITE_FILE: join(cwd, 'audit.db'),
+  };
+  const run = async (...args: string[]) => {
+    const output: string[] = [];
+    await runSchemaCommand(args, cwd, env, message => output.push(message));
+    return output.join('\n');
+  };
+  const digest = async () => {
+    const output = await run('plan');
+    const match = /sha256=([a-f0-9]{64})/.exec(output);
+    assert.ok(match, output);
+    return match[1]!;
+  };
+  try {
+    for (const file of [env.CLOSECHAT_DB_SQLITE_FILE, env.CLOSECHAT_KEY_DB_SQLITE_FILE, env.CLOSECHAT_AUDIT_DB_SQLITE_FILE]) new DatabaseSync(file).close();
+    const initial = await digest();
+    await assert.rejects(run('sync', '--digest=' + '0'.repeat(64)), /--digest=/);
+    assert.equal(await digest(), initial);
+    assert.match(await run('sync', '--digest=' + initial), /applied=[1-9]/);
+    const current = await run('check');
+    assert.equal((current.match(/add=0 blockers=0/g) ?? []).length, 3);
+    const db = new DatabaseSync(env.CLOSECHAT_DB_SQLITE_FILE);
+    try {
+      db.exec("INSERT INTO users (account_id, username, nickname, joined_at) VALUES (zeroblob(16), 'fixture-dev', 'Fixture', CURRENT_TIMESTAMP)");
+      db.exec('ALTER TABLE users DROP COLUMN bio');
+      db.exec('DROP INDEX accounts_status_joined');
+    } finally { db.close(); }
+    assert.match(await run('sync', '--digest=' + await digest()), /applied=2 /);
+    const updated = new DatabaseSync(env.CLOSECHAT_DB_SQLITE_FILE, { readOnly: true });
+    try {
+      assert.deepEqual({ ...updated.prepare('SELECT username, bio FROM users').get() }, { username: 'fixture-dev', bio: '' });
+      assert.deepEqual(updated.prepare('SELECT name FROM pragma_index_info(?) ORDER BY seqno').all('accounts_status_joined').map(row => row.name), ['status', 'joined_at']);
+    }
+    finally { updated.close(); }
+    assert.match(await run('sync', '--digest=' + await digest()), /applied=0 /);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('different SQLite path spellings may not point to the same database', () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'closechat-schema-alias-'));
+  try {
+    const business = join(cwd, 'business.db');
+    const keys = join(cwd, 'linked.db');
+    new DatabaseSync(business).close();
+    linkSync(business, keys);
+    assert.throws(() => resolveDatabaseTargets({
+      CLOSECHAT_DB_CLIENT: 'sqlite', CLOSECHAT_DB_SQLITE_FILE: business,
+      CLOSECHAT_KEY_DB_CLIENT: 'sqlite', CLOSECHAT_KEY_DB_SQLITE_FILE: keys,
+    }, true, ['business', 'keys']), /不同数据库/);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});

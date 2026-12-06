@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { randomBytes } from 'node:crypto';
+import { AdminService, AdminError } from '../../packages/api-server/src/admin/admin-service.ts';
+import { generateTotpSecret, sealMfaCredential, totpCode, totpStep, openMfaCredential } from '../../packages/api-server/src/admin/mfa.ts';
+import { hashPassword } from '../../packages/api-server/src/password.ts';
+import { FakeAdminStore, FakeAuditStore } from './admin-fixtures.ts';
+
+const adminSecret = randomBytes(32);
+const kek = randomBytes(32);
+const password = 'correct horse battery staple';
+const fixedNow = 1_800_000_000_000;
+
+async function setup() {
+  const store = new FakeAdminStore();
+  const audit = new FakeAuditStore();
+  const passwordHash = await hashPassword(password);
+  const secret = generateTotpSecret();
+  const accountId = store.addAccount({ username: 'alice', passwordHash, mfaCiphertext: sealMfaCredential(kek, secret, 0) });
+  store.grants.set('grant-1', { accountId, role: 'admin', grantedBy: accountId, grantedAt: 0, expiresAt: null });
+  const service = new AdminService({ store, audit, adminSecret, kek, now: () => fixedNow });
+  return { store, audit, service, accountId, secret, passwordHash };
+}
+
+const codeFor = (secret: string, offset = 0) => totpCode(secret, totpStep(fixedNow) + offset);
+
+function expectFailure(promise: Promise<unknown>, status: number, code?: string) {
+  return assert.rejects(promise, (error: unknown) => {
+    assert.ok(error instanceof AdminError);
+    assert.equal(error.status, status);
+    if (code) assert.equal(error.code, code);
+    return true;
+  });
+}
+
+test('login requires a fresh TOTP code and records the decision', async () => {
+  const context = await setup();
+  const session = await context.service.login({ username: 'alice', password, totp: codeFor(context.secret), ip: '127.0.0.1' });
+  assert.ok('token' in session);
+  assert.equal(session.actor.role, 'admin');
+  assert.equal(session.actor.is_root, false);
+  assert.equal(context.audit.events.at(-1)?.action, 'admin.login');
+  assert.ok(await context.service.readSession(session.token));
+
+  await expectFailure(context.service.login({ username: 'alice', password, totp: codeFor(context.secret) }), 401, 'invalid_credentials');
+  assert.equal(context.audit.events.at(-1)?.action, 'admin.login.denied');
+});
+
+test('an invitation asks only for the current code, privilege changes still need the password', async () => {
+  const context = await setup();
+  const session = await context.service.login({ username: 'alice', password, totp: codeFor(context.secret), ip: '127.0.0.1' });
+  assert.ok('token' in session);
+
+  const created = await context.service.reauth(session.actor, {
+    password: '', totp: codeFor(context.secret, 1), action: 'invitation.create', target_id: null,
+  });
+  assert.equal(created.action, 'invitation.create');
+
+  await expectFailure(context.service.reauth(session.actor, {
+    password: '', totp: codeFor(context.secret, 2), action: 'user.status.change', target_id: null,
+  }), 401, 'invalid_credentials');
+});
+
+test('an active admin session slides forward instead of expiring on a fixed date', async () => {
+  const context = await setup();
+  const session = await context.service.login({ username: 'alice', password, totp: codeFor(context.secret), ip: '127.0.0.1' });
+  assert.ok('token' in session);
+  const fourteenDays = 14 * 24 * 60 * 60 * 1000;
+  assert.equal(session.expiresAt - fixedNow, fourteenDays);
+
+  // 十三天后再来一次请求：绝对到期时间必须继续往后滚，而不是停在首次登录那天。
+  const later = fixedNow + 13 * 24 * 60 * 60 * 1000;
+  const sliding = new AdminService({
+    store: context.store, audit: context.audit, adminSecret, kek, now: () => later,
+  });
+  assert.ok(await sliding.readSession(session.token));
+  const record = context.store.sessions.get(session.sessionId);
+  assert.equal(record?.expiresAt, later + fourteenDays);
+});
+
+test('wrong password, unknown account and missing grant answer identically', async () => {
+  const context = await setup();
+  await expectFailure(context.service.login({ username: 'alice', password: 'wrong password value', totp: codeFor(context.secret) }), 401, 'invalid_credentials');
+  await expectFailure(context.service.login({ username: 'nobody', password, totp: codeFor(context.secret) }), 401, 'invalid_credentials');
+
+  const viewerId = context.store.addAccount({ username: 'bob', passwordHash: await hashPassword(password), mfaCiphertext: sealMfaCredential(kek, generateTotpSecret(), 0) });
+  await expectFailure(context.service.login({ username: 'bob', password, totp: codeFor(openMfaCredential(kek, context.store.accounts.get(viewerId)!.mfaCiphertext!).secret) }), 401);
+});
+
+test('an account without MFA can only enrol, and the ticket is single use', async () => {
+  const context = await setup();
+  const secret = generateTotpSecret();
+  const accountId = context.store.addAccount({ username: 'carol', passwordHash: await hashPassword(password) });
+  context.store.grants.set('grant-2', { accountId, role: 'viewer', grantedBy: accountId, grantedAt: 0, expiresAt: null });
+
+  const pending = await context.service.login({ username: 'carol', password, totp: '', ip: '127.0.0.1' });
+  assert.ok('status' in pending && pending.status === 'mfa_enrollment_required');
+  const ticket = pending.ticket;
+  await expectFailure(context.service.enrollMfa({ ticket, secret, code: '000000', ip: '127.0.0.1' }), 400, 'invalid_mfa_code');
+  const enrolled = await context.service.enrollMfa({ ticket, secret, code: totpCode(secret, totpStep(fixedNow)), ip: '127.0.0.1' });
+  assert.equal(enrolled.actor.role, 'viewer');
+  assert.ok(context.store.accounts.get(accountId)?.mfaCiphertext);
+  await expectFailure(context.service.enrollMfa({ ticket, secret, code: totpCode(secret, totpStep(fixedNow) + 1), ip: '127.0.0.1' }), 401, 'invalid_ticket');
+});
+
+test('sensitive writes need a single-use action token bound to the target', async () => {
+  const context = await setup();
+  const session = await context.service.login({ username: 'alice', password, totp: codeFor(context.secret), ip: '127.0.0.1' });
+  assert.ok('token' in session);
+  const actor = session.actor;
+  const target = context.store.addAccount({ username: 'dave', passwordHash: await hashPassword(password) });
+
+  await expectFailure(context.service.setUserStatus(actor, { accountId: target, status: 'suspended', actionToken: '' }), 428, 'action_token_required');
+  const reauth = await context.service.reauth(actor, { password, totp: codeFor(context.secret, 1), action: 'user.status.change', target_id: target });
+  // A token bound to one target cannot drive the same action on another account.
+  const other = context.store.addAccount({ username: 'eve', passwordHash: await hashPassword(password) });
+  await expectFailure(context.service.setUserStatus(actor, { accountId: other, status: 'suspended', actionToken: reauth.token }), 401, 'action_token_invalid');
+  await context.service.setUserStatus(actor, { accountId: target, status: 'suspended', actionToken: reauth.token });
+  assert.equal(context.store.accounts.get(target)?.status, 'suspended');
+  await expectFailure(context.service.setUserStatus(actor, { accountId: target, status: 'active', actionToken: reauth.token }), 401, 'action_token_invalid');
+  assert.equal(context.audit.events.at(-1)?.action, 'user.status.change');
+  assert.equal(context.audit.events.at(-1)?.metadata.previous_status, 'active');
+});
+
+test('a viewer cannot change status even with a valid token', async () => {
+  const context = await setup();
+  const viewerId = context.store.addAccount({ username: 'erin', passwordHash: await hashPassword(password), mfaCiphertext: sealMfaCredential(kek, generateTotpSecret(), 0) });
+  context.store.grants.set('grant-3', { accountId: viewerId, role: 'viewer', grantedBy: viewerId, grantedAt: 0, expiresAt: null });
+  const secret = openMfaCredential(kek, context.store.accounts.get(viewerId)!.mfaCiphertext!).secret;
+  const session = await context.service.login({ username: 'erin', password, totp: codeFor(secret), ip: '127.0.0.1' });
+  assert.ok('token' in session);
+  const target = context.store.addAccount({ username: 'frank', passwordHash: await hashPassword(password) });
+  await expectFailure(context.service.setUserStatus(session.actor, { accountId: target, status: 'suspended', actionToken: 'x' }), 403, 'forbidden');
+});
+
+test('a stalled audit outbox blocks sensitive writes', async () => {
+  const context = await setup();
+  const session = await context.service.login({ username: 'alice', password, totp: codeFor(context.secret), ip: '127.0.0.1' });
+  assert.ok('token' in session);
+  const target = context.store.addAccount({ username: 'gina', passwordHash: await hashPassword(password) });
+  const reauth = await context.service.reauth(session.actor, { password, totp: codeFor(context.secret, 1), action: 'user.status.change', target_id: target });
+  context.audit.backlog = 501;
+  await expectFailure(context.service.setUserStatus(session.actor, { accountId: target, status: 'suspended', actionToken: reauth.token }), 503, 'audit_backlog');
+  assert.equal(context.store.accounts.get(target)?.status, 'active');
+});
+
+test('bootstrap creates the root exactly once and refuses replay', async () => {
+  const store = new FakeAdminStore();
+  const audit = new FakeAuditStore();
+  const service = new AdminService({ store, audit, adminSecret, kek, now: () => fixedNow });
+  const token = randomBytes(32).toString('base64url');
+  await store.stageBootstrapToken(service.tokenDigest(token, 'action'), fixedNow + 3_600_000);
+  const secret = generateTotpSecret();
+  const result = await service.bootstrap({
+    token, username: 'root-user', password: 'Str0ng-Passphrase-2026',
+    mfa_secret: secret, mfa_code: totpCode(secret, totpStep(fixedNow)),
+  });
+  assert.equal(result.username, 'root-user');
+  assert.equal(store.root.initialized, true);
+  assert.equal(store.root.rootAccountId, result.account_id);
+  assert.equal(audit.events.at(-1)?.action, 'root.bootstrap');
+  await expectFailure(service.bootstrap({
+    token, username: 'second-root', password: 'Str0ng-Passphrase-2026',
+    mfa_secret: secret, mfa_code: totpCode(secret, totpStep(fixedNow)),
+  }), 400, 'bootstrap_already_initialized');
+});
+
+test('a rejected bootstrap code names the clock gap instead of failing silently', async () => {
+  const store = new FakeAdminStore();
+  const audit = new FakeAuditStore();
+  const service = new AdminService({ store, audit, adminSecret, kek, now: () => fixedNow });
+  const token = randomBytes(32).toString('base64url');
+  await store.stageBootstrapToken(service.tokenDigest(token, 'action'), fixedNow + 3_600_000);
+  const secret = generateTotpSecret();
+  // Four steps ahead is the shape of a host whose clock runs two minutes behind.
+  await assert.rejects(
+    service.bootstrap({
+      token, username: 'root-user', password: 'Str0ng-Passphrase-2026',
+      mfa_secret: secret, mfa_code: totpCode(secret, totpStep(fixedNow) + 4),
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof AdminError);
+      assert.equal(error.code, 'invalid_mfa_code');
+      assert.equal(error.details?.skew_steps, 4);
+      assert.equal(error.details?.skew_seconds, 120);
+      assert.equal(error.details?.server_time, fixedNow);
+      return true;
+    },
+  );
+  assert.equal(store.root.initialized, false, 'a rejected code must not create the root');
+});
+
+test('root-only actions are refused for granted administrators', async () => {
+  const context = await setup();
+  const session = await context.service.login({ username: 'alice', password, totp: codeFor(context.secret), ip: '127.0.0.1' });
+  assert.ok('token' in session);
+  await expectFailure(context.service.transferRoot(session.actor, {
+    targetUsername: 'alice', confirmation: 'TRANSFER', actionToken: 'x',
+  }), 403, 'forbidden');
+  assert.equal(context.store.grants.size, 1);
+});

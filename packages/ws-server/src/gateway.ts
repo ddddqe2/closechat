@@ -1,0 +1,408 @@
+/*
+ * Owns live chat connections: authentication, ordered delivery, acknowledgements,
+ * per-device re-sealing, friend events and offline catch-up. A sender is acknowledged
+ * only after the message is committed and every target device is either pushed or queued.
+ */
+import { WebSocketServer, type WebSocket } from 'ws';
+import type { IncomingMessage } from 'node:http';
+import type { Duplex } from 'node:stream';
+import { randomBytes } from 'node:crypto';
+import {
+  parseClientFrame, PROTOCOL_VERSION,
+  type ClientFrame, type ConversationState, type DeliveredMessage, type ErrorCode, type FriendState,
+  type Presence, type ServerFrame,
+} from '@closechat/shared/protocol';
+import type { DeviceKeyStore, MessageStore, StoredMessage } from '@closechat/shared/chat-store';
+import { MemoryPresence, type PresenceStore } from './presence.ts';
+
+export interface Authenticator {
+  /** Resolves a chat access token to its account and device; null rejects the socket. */
+  resolve(token: string, deviceId: string): Promise<{ accountId: string } | null>;
+}
+
+export interface GatewayOptions {
+  store: MessageStore;
+  keys: DeviceKeyStore;
+  auth: Authenticator;
+  presence?: PresenceStore;
+  heartbeatMs?: number;
+  authTimeoutMs?: number;
+  historyPageSize?: number;
+  maxQueued?: number;
+  now?: () => number;
+}
+
+interface Session {
+  accountId: string;
+  deviceId: string;
+  socket: WebSocket;
+  alive: boolean;
+  windowStart: number;
+  windowCount: number;
+  offered: Set<string>;
+  wireId: bigint;
+  salt: bigint;
+  lastMsgId: bigint;
+  lastSeq: number;
+}
+
+const AUTH_TIMEOUT_MS = 10_000;
+const HEARTBEAT_MS = 30_000;
+const RATE_WINDOW_MS = 1_000;
+const RATE_LIMIT = 20;
+const MAX_FRAME_BYTES = 1_200_000;
+
+export class ChatGateway {
+  private readonly sessions = new Map<WebSocket, Session>();
+  private readonly byDevice = new Map<string, Session>();
+  private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES });
+  private readonly heartbeat: NodeJS.Timeout;
+  private readonly now: () => number;
+  private readonly presence: PresenceStore;
+
+  private readonly options: GatewayOptions;
+
+  constructor(options: GatewayOptions) {
+    this.options = options;
+    this.now = options.now ?? Date.now;
+    this.presence = options.presence ?? new MemoryPresence(this.now);
+    this.wss.on('connection', (socket) => this.accept(socket));
+    this.heartbeat = setInterval(() => this.sweep(), options.heartbeatMs ?? HEARTBEAT_MS);
+    this.heartbeat.unref?.();
+  }
+
+  handleUpgrade = (request: IncomingMessage, socket: Duplex, head: Buffer): void => {
+    this.wss.handleUpgrade(request, socket, head, (ws) => this.wss.emit('connection', ws, request));
+  };
+
+  /** Cross-package entry used by HTTP friend mutations and presence changes. */
+  emit(accountId: string, frame: ServerFrame): void {
+    for (const session of this.socketsOf(accountId)) this.send(session.socket, frame);
+  }
+
+  async close(): Promise<void> {
+    clearInterval(this.heartbeat);
+    // A peer may already be half-closed; terminate instead of waiting on a handshake.
+    for (const socket of this.wss.clients) socket.terminate();
+    this.sessions.clear();
+    this.byDevice.clear();
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 1000);
+      timer.unref?.();
+      this.wss.close(() => { clearTimeout(timer); resolve(); });
+    });
+  }
+
+  private accept(socket: WebSocket): void {
+    const timer = setTimeout(() => {
+      if (!this.sessions.has(socket)) socket.close(4401, 'auth_required');
+    }, this.options.authTimeoutMs ?? AUTH_TIMEOUT_MS);
+    socket.on('close', () => {
+      clearTimeout(timer);
+      const session = this.sessions.get(socket);
+      if (session) void this.detach(session);
+    });
+    socket.on('pong', () => {
+      const session = this.sessions.get(socket);
+      if (!session) return;
+      session.alive = true;
+      void this.presence.refresh(session.accountId, session.deviceId).catch(() => undefined);
+    });
+    socket.on('message', (data) => {
+      void this.receive(socket, data.toString()).catch(() => this.send(socket, {
+        type: 'error', request_id: null, code: 'internal', message: 'Request could not be processed',
+      }));
+    });
+    socket.on('error', () => socket.terminate());
+  }
+
+  private send(socket: WebSocket, frame: ServerFrame): void {
+    if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(frame));
+  }
+
+  private fail(socket: WebSocket, code: ErrorCode, requestId: string | null, message: string): void {
+    this.send(socket, { type: 'error', request_id: requestId, code, message });
+  }
+
+  private async receive(socket: WebSocket, raw: string): Promise<void> {
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch {
+      this.fail(socket, 'invalid_frame', null, 'Frame is not valid JSON');
+      return;
+    }
+    const frame = parseClientFrame(parsed);
+    if (!frame) {
+      this.fail(socket, 'invalid_frame', typeof (parsed as { request_id?: unknown })?.request_id === 'string'
+        ? (parsed as { request_id: string }).request_id : null, 'Frame does not match the protocol');
+      return;
+    }
+    const session = this.sessions.get(socket);
+    if (!session) {
+      if (frame.type !== 'auth') {
+        this.fail(socket, 'auth_required', 'request_id' in frame ? frame.request_id : null, 'Authenticate before sending frames');
+        return;
+      }
+      await this.authenticate(socket, frame);
+      return;
+    }
+    if (!this.allow(session)) {
+      this.fail(socket, 'rate_limited', 'request_id' in frame ? frame.request_id : null, 'Too many frames');
+      return;
+    }
+    switch (frame.type) {
+      case 'auth':
+        this.fail(socket, 'invalid_frame', frame.request_id, 'Already authenticated');
+        return;
+      case 'ping':
+        this.send(socket, { type: 'pong', nonce: frame.nonce });
+        return;
+      case 'message.send':
+        await this.onSend(session, frame);
+        return;
+      case 'sync.request':
+        await this.onSync(session, frame);
+        return;
+      case 'sync.ack': {
+        const ids = [...new Set(frame.message_ids)].filter(id => session.offered.has(id));
+        if (!ids.length) return;
+        await this.options.store.confirmDelivery(session.deviceId, ids);
+        for (const id of ids) session.offered.delete(id);
+        return;
+      }
+      case 'message.read':
+        await this.onRead(session, frame);
+        return;
+      default:
+        this.fail(socket, 'invalid_frame', null, 'Unsupported frame');
+    }
+  }
+
+  private allow(session: Session): boolean {
+    const now = this.now();
+    if (now - session.windowStart >= RATE_WINDOW_MS) {
+      session.windowStart = now;
+      session.windowCount = 0;
+    }
+    session.windowCount += 1;
+    return session.windowCount <= RATE_LIMIT;
+  }
+
+  private async authenticate(socket: WebSocket, frame: Extract<ClientFrame, { type: 'auth' }>): Promise<void> {
+    if (frame.protocol !== PROTOCOL_VERSION) {
+      this.fail(socket, 'protocol_mismatch', frame.request_id, 'Unsupported protocol version');
+      socket.close(4400, 'protocol_mismatch');
+      return;
+    }
+    let resolved: { accountId: string } | null = null;
+    try {
+      resolved = await this.options.auth.resolve(frame.token, frame.device_id);
+    } catch {
+      resolved = null;
+    }
+    if (!resolved) {
+      this.fail(socket, 'auth_failed', frame.request_id, 'Authentication rejected');
+      socket.close(4401, 'auth_failed');
+      return;
+    }
+    const existing = this.byDevice.get(frame.device_id);
+    if (existing && existing.socket !== socket) existing.socket.close(4402, 'replaced_by_new_connection');
+    const session: Session = {
+      accountId: resolved.accountId, deviceId: frame.device_id, socket, alive: true,
+      windowStart: this.now(), windowCount: 0, offered: new Set(),
+      wireId: randomBytes(8).readBigInt64LE(), salt: randomBytes(8).readBigInt64LE(), lastMsgId: 0n, lastSeq: -1,
+    };
+    this.sessions.set(socket, session);
+    this.byDevice.set(frame.device_id, session);
+    this.send(socket, {
+      type: 'connection.ready', request_id: frame.request_id, session_id: session.wireId.toString(),
+      device_id: frame.device_id, server_salt: session.salt.toString(),
+      protocol: PROTOCOL_VERSION,
+    });
+    await this.presence.markOnline(session.accountId, session.deviceId).catch(() => undefined);
+    await this.broadcastPresence(session.accountId);
+  }
+
+  private async detach(session: Session): Promise<void> {
+    this.sessions.delete(session.socket);
+    if (this.byDevice.get(session.deviceId) === session) this.byDevice.delete(session.deviceId);
+    await this.presence.markOffline(session.accountId, session.deviceId).catch(() => undefined);
+    await this.broadcastPresence(session.accountId);
+  }
+
+  private socketsOf(accountId: string): Session[] {
+    return [...this.sessions.values()].filter((session) => session.accountId === accountId);
+  }
+
+  /** Presence is announced to friends only; an account never learns its own status this way. */
+  private async broadcastPresence(accountId: string): Promise<void> {
+    const friends = await this.options.store.friendsOf(accountId).catch(() => []);
+    if (!friends.length) return;
+    const status = this.socketsOf(accountId).length > 0 ? 'online' : await this.presence.statusOf(accountId).catch(() => 'offline' as Presence);
+    const devices = this.socketsOf(accountId).length;
+    for (const friend of friends) {
+      const visible: Presence = friend.shares_presence ? status : 'unknown';
+      this.emit(friend.account_id, { type: 'presence.update', account_id: accountId, status: visible, devices });
+    }
+  }
+
+  private async decorateConversation(accountId: string, state: ConversationState): Promise<ConversationState> {
+    // Presence is visible only when the peer is a friend and shares it; the flag belongs to the viewer's friend row.
+    const friends = await this.options.store.friendsOf(accountId).catch(() => []);
+    const shares = friends.find(friend => friend.account_id === state.peer_account_id)?.shares_presence ?? false;
+    const presence: Presence = shares ? await this.presence.statusOf(state.peer_account_id).catch(() => 'unknown' as Presence) : 'unknown';
+    return { ...state, presence };
+  }
+
+  private async seal(message: StoredMessage, deviceId: string): Promise<string | null> {
+    return this.options.keys
+      .sealForDevice(deviceId, Buffer.from(JSON.stringify({ text: message.body }), 'utf8'))
+      .catch(() => null);
+  }
+
+  private async onSend(session: Session, frame: Extract<ClientFrame, { type: 'message.send' }>): Promise<void> {
+    if (frame.chat_type === 'secret') {
+      this.fail(session.socket, 'secret_unsupported', frame.request_id, 'Secret chats are not available yet');
+      return;
+    }
+    const participants = await this.options.store.participants(frame.conversation_id);
+    if (!participants.includes(session.accountId)) {
+      this.fail(session.socket, 'not_a_member', frame.request_id, 'Conversation is not available');
+      return;
+    }
+    if (!await this.options.store.isFriend(session.accountId, frame.conversation_id)) {
+      this.fail(session.socket, 'not_friends', frame.request_id, 'Friendship is required to send messages');
+      return;
+    }
+    let plaintext: Buffer;
+    try {
+      const { header, payload } = await this.options.keys.openFromDevice(session.deviceId, Buffer.from(frame.ciphertext, 'base64'));
+      const now = Math.floor(this.now() / 1000);
+      if (header.sessionId !== session.wireId || header.salt !== session.salt ||
+          Math.abs(now - header.timestamp) > 60 || header.msgId >> 32n !== BigInt(header.timestamp) ||
+          (header.msgId & 3n) !== 0n || header.msgId <= session.lastMsgId || header.seqNo <= session.lastSeq) {
+        throw new Error('invalid_packet_context');
+      }
+      session.lastMsgId = header.msgId;
+      session.lastSeq = header.seqNo;
+      plaintext = payload;
+    } catch {
+      this.fail(session.socket, 'invalid_frame', frame.request_id, 'Payload could not be opened');
+      return;
+    }
+    let body: string;
+    try {
+      const decoded = JSON.parse(plaintext.toString('utf8')) as { text?: unknown };
+      if (typeof decoded.text !== 'string' || decoded.text.length === 0 || decoded.text.length > 8000) throw new Error('bad body');
+      body = decoded.text;
+    } catch {
+      this.fail(session.socket, 'invalid_frame', frame.request_id, 'Message body is invalid');
+      return;
+    }
+    const appended = await this.options.store.append({
+      conversationId: frame.conversation_id, senderAccountId: session.accountId,
+      senderDeviceId: session.deviceId, clientMsgId: frame.client_msg_id,
+      chatType: 'cloud', body, now: this.now(),
+    });
+    this.send(session.socket, {
+      type: 'message.ack', request_id: frame.request_id, client_msg_id: frame.client_msg_id,
+      server_msg_id: appended.stored.server_msg_id, seq: appended.stored.seq,
+    });
+    if (!appended.duplicate) await this.fanout(participants, appended.stored);
+    for (const device of this.socketsOf(session.accountId)) {
+      if (device === session) continue;
+      const conversation = await this.options.store.conversationFor(device.accountId, frame.conversation_id);
+      if (conversation) this.send(device.socket, { type: 'conversation.update', conversation: await this.decorateConversation(session.accountId, conversation) });
+    }
+  }
+
+  private async fanout(participants: string[], stored: StoredMessage): Promise<void> {
+    for (const accountId of participants) {
+      for (const deviceId of await this.options.store.devicesOf(accountId)) {
+        const live = this.byDevice.get(deviceId);
+        if (!live) continue;
+        const sealed = await this.seal(stored, deviceId);
+        if (!sealed || !this.offer(live, stored.server_msg_id)) continue;
+        this.send(live.socket, { type: 'message.new', message: {
+          conversation_id: stored.conversation_id, server_msg_id: stored.server_msg_id, seq: stored.seq,
+          sender_account_id: stored.sender_account_id, sender_device_id: stored.sender_device_id,
+          chat_type: stored.chat_type, created_at: stored.created_at, ciphertext: sealed,
+        } });
+        const conversation = await this.options.store.conversationFor(accountId, stored.conversation_id);
+        if (conversation) this.send(live.socket, { type: 'conversation.update', conversation: await this.decorateConversation(accountId, conversation) });
+      }
+    }
+  }
+
+  private offer(session: Session, messageId: string): boolean {
+    if (session.offered.size >= (this.options.maxQueued ?? 1000) && !session.offered.has(messageId)) {
+      session.socket.close(1013, 'delivery_backlog');
+      return false;
+    }
+    session.offered.add(messageId);
+    return true;
+  }
+
+  private async onSync(session: Session, frame: Extract<ClientFrame, { type: 'sync.request' }>): Promise<void> {
+    const pageSize = this.options.historyPageSize ?? 200;
+    const collected = new Map<string, StoredMessage>();
+    for (const cursor of frame.cursors) {
+      const conversation = await this.options.store.conversationFor(session.accountId, cursor.conversation_id);
+      if (!conversation) continue;
+      for (const message of await this.options.store.history(cursor.conversation_id, {
+        afterSeq: cursor.after_seq, limit: pageSize, order: 'ascending',
+      })) {
+        collected.set(message.server_msg_id, message);
+      }
+    }
+    for (const queued of await this.options.store.drain(session.deviceId, 0, pageSize)) {
+      collected.set(queued.server_msg_id, queued);
+    }
+    const messages: DeliveredMessage[] = [];
+    for (const message of [...collected.values()].slice(0, pageSize)) {
+      const sealed = await this.seal(message, session.deviceId);
+      if (!sealed || !this.offer(session, message.server_msg_id)) continue;
+      messages.push({
+        conversation_id: message.conversation_id, server_msg_id: message.server_msg_id, seq: message.seq,
+        sender_account_id: message.sender_account_id, sender_device_id: message.sender_device_id,
+        chat_type: message.chat_type, created_at: message.created_at, ciphertext: sealed,
+      });
+    }
+    messages.sort((a, b) => a.seq - b.seq);
+    const friends = await this.options.store.friendsOf(session.accountId).catch(() => []);
+    const requests = await this.options.store.pendingRequests(session.accountId).catch(() => []);
+    const statuses: Record<string, Presence> = await this.presence.statusOfMany(friends.map(friend => friend.account_id)).catch(() => ({}));
+    const friendStates: FriendState[] = friends.map(friend => ({
+      account_id: friend.account_id, username: friend.username, nickname: friend.nickname, avatar: friend.avatar,
+      presence: friend.shares_presence ? statuses[friend.account_id] ?? 'offline' : 'unknown',
+    }));
+    const conversations = await Promise.all((await this.options.store.listConversations(session.accountId))
+      .map(conversation => this.decorateConversation(session.accountId, conversation)));
+    this.send(session.socket, {
+      type: 'sync.response', request_id: frame.request_id, messages,
+      conversations, friends: friendStates, requests: requests.map(request => ({
+        account_id: request.account_id, username: request.username, nickname: request.nickname,
+        avatar: request.avatar, requested_at: request.requested_at,
+      })), presence: statuses, cursor: messages.at(-1)?.seq ?? 0,
+    });
+  }
+
+  private async onRead(session: Session, frame: Extract<ClientFrame, { type: 'message.read' }>): Promise<void> {
+    const state = await this.options.store.markRead(session.accountId, frame.conversation_id, frame.seq).catch(() => null);
+    if (!state) return;
+    const decorated = await this.decorateConversation(session.accountId, state);
+    for (const device of this.socketsOf(session.accountId)) {
+      this.send(device.socket, { type: 'conversation.update', conversation: decorated });
+    }
+  }
+
+  private sweep(): void {
+    for (const session of this.sessions.values()) {
+      if (!session.alive) {
+        session.socket.terminate();
+        continue;
+      }
+      session.alive = false;
+      session.socket.ping();
+    }
+  }
+}

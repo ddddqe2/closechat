@@ -1,15 +1,22 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createProfile, normalizeUsername, parseAvatarDataUrl, projectExactDiscovery, projectProfile, updateProfile } from '../packages/shared/src/profile.ts';
+import { createProfile, normalizeUsername, parseAvatarDataUrl, projectExactDiscovery, projectProfile, updateProfile } from '../../packages/shared/src/profile.ts';
 
 const createOwner = () => createProfile('account-a', 'alice-dev', '2026-01-02T03:04:05.000Z');
 const stranger = { accountId: 'account-b', friendship: 'available' as const };
 const friend = { accountId: 'account-b', friendship: 'friend' as const };
 
-test('canonical usernames follow GitHub-like case-insensitive identity rules', () => {
-  assert.equal(normalizeUsername(' Alice-Dev '), 'alice-dev');
-  for (const invalid of ['ab', '-alice', 'alice-', 'alice--dev', 'alice.dev', '你好']) assert.equal(normalizeUsername(invalid), null);
-  assert.throws(() => createProfile('a', 'Alice', '2026-01-01T00:00:00.000Z'));
+test('usernames follow GitHub rules and keep the case the owner typed', () => {
+  assert.equal(normalizeUsername(' Alice-Dev '), 'Alice-Dev');
+  assert.equal(normalizeUsername('a'), 'a');
+  assert.equal(normalizeUsername('QZX'), 'QZX');
+  for (const invalid of ['-alice', 'alice-', 'alice--dev', 'alice.dev', '你好', 'a'.repeat(40)]) {
+    assert.equal(normalizeUsername(invalid), null);
+  }
+  // Uniqueness is case-insensitive, storage is not: the display form survives.
+  const owner = createProfile('a', 'Alice', '2026-01-01T00:00:00.000Z');
+  assert.equal(owner.username, 'Alice');
+  assert.equal(owner.nickname, 'Alice');
 });
 
 test('avatar data URL enforces MIME, signature, canonical base64 and decoded byte limit', () => {
@@ -23,13 +30,17 @@ test('avatar data URL enforces MIME, signature, canonical base64 and decoded byt
   assert.deepEqual(parseAvatarDataUrl(tooLarge), { ok: false, error: 'avatar_too_large' });
 });
 
-test('profile starts with username nickname and conservative privacy', () => {
+test('profile starts public and is searchable with presence shared to friends', () => {
   const owner = createOwner();
   assert.equal(owner.nickname, owner.username);
-  assert.deepEqual(projectProfile(owner, stranger), null);
+  assert.deepEqual(owner.privacy, {
+    profile: 'public', nickname: 'public', bio: 'public', joinedAt: 'public',
+    isSearchable: true, sharesPresence: true,
+  });
   assert.deepEqual(projectProfile(owner, { accountId: 'account-a', friendship: 'available' }), {
     username: 'alice-dev', avatar: null, nickname: 'alice-dev', bio: '', joinedAt: '2026-01-02T03:04:05.000Z',
   });
+  assert.equal(projectProfile(owner, friend, 'online')?.presence, 'online', 'presence is shared by default');
 });
 
 test('public profile projects independently controlled metadata only', () => {
@@ -45,13 +56,15 @@ test('public profile projects independently controlled metadata only', () => {
   assert.equal(JSON.stringify(publicView)?.includes('account-a'), false);
 });
 
-test('friends receive allowed metadata and presence only after opt-in', () => {
+test('friends receive allowed metadata and presence according to the account choice', () => {
   const owner = createOwner();
   owner.privacy.profile = 'friends';
   owner.privacy.nickname = 'friends';
   owner.privacy.bio = 'friends';
   owner.privacy.joinedAt = 'friends';
   owner.bio = 'Maintains secure tooling';
+  // Presence is shared by default; turning it off hides it from friends as well.
+  owner.privacy.sharesPresence = false;
   const hidden = projectProfile(owner, friend, 'online');
   assert.equal(hidden?.bio, 'Maintains secure tooling');
   assert.equal(hidden?.joinedAt, '2026-01-02T03:04:05.000Z');
@@ -85,7 +98,7 @@ test('private profile projection never returns account, message, device or key d
   assert.equal(JSON.stringify(view)?.includes('secret'), false);
 });
 
-test('only the owner can update the profile and username stays immutable', () => {
+test('only the owner can update the profile and the patch cannot smuggle identity', () => {
   const owner = createOwner();
   assert.deepEqual(updateProfile(owner, 'account-b', { nickname: 'Other' }), { ok: false, error: 'forbidden' });
   assert.deepEqual(updateProfile(owner, owner.accountId, { username: 'other-dev' }), { ok: false, error: 'invalid_patch' });

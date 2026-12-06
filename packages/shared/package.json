@@ -5,7 +5,13 @@
   "type": "module",
   "exports": {
     "./profile": "./src/profile.ts",
-    "./auth": "./src/auth.ts"
+    "./endpoints": "./src/endpoints.ts",
+    "./crypto": "./src/crypto.ts",
+    "./protocol": "./src/protocol.ts",
+    "./chat-store": "./src/chat-store.ts",
+    "./client-crypto": "./src/client-crypto.ts",
+    "./aes": "./src/aes.ts",
+    "./admin": "./src/admin.ts"
   },
   "dependencies": {
     "zod": "^3.25.0"

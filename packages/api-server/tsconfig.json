@@ -12,6 +12,7 @@
     ],
     "allowImportingTsExtensions": true,
     "noEmit": true,
+    "erasableSyntaxOnly": true,
     "rootDir": "../..",
     "baseUrl": "../..",
     "paths": {
@@ -23,6 +24,7 @@
   "include": [
     "src/**/*.ts",
     "tests/**/*.ts",
-    "../../packages/shared/src/**/*.ts"
+    "../../packages/shared/src/**/*.ts",
+    "../../packages/ws-server/src/**/*.ts"
   ]
 }

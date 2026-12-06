@@ -1,0 +1,170 @@
+/*
+ * Boots one chat process: versioned HTTP, live WebSocket delivery and the static
+ * client share a single listener. Administration runs as a separate entry point.
+ */
+import { readFileSync } from 'node:fs';
+import { secretsFile } from './local-paths.ts';
+import { once } from 'node:events';
+import type { HistoryQuery } from '@closechat/shared/chat-store';
+import { mysqlPool, resolveDatabaseTargets } from './database.ts';
+import { loadEnvironment } from './config.ts';
+import { API_BASE_PATH, EP } from '@closechat/shared/endpoints';
+import { databaseSchema } from './schema.ts';
+import { readMySqlSchema } from './schema-cli.ts';
+import { planSchema } from './schema-reconcile.ts';
+import { ChatGateway } from '@closechat/ws-server/src/gateway.ts';
+import { AdmissionLimiter, createAdmissionRedis } from './rate-limit.ts';
+import { createChatIngress } from './http.ts';
+import { ChatSessions } from './session.ts';
+import { MySqlChatStore } from './mysql-store.ts';
+import { DeviceHandshake, loadServerKeys } from './handshake.ts';
+import { handleSocial } from './social.ts';
+import { RedisPresence } from './presence.ts';
+import { createCredentialVerifier } from './registration.ts';
+import { startDevPage } from './dev-page.ts';
+import type { DevPage } from './dev-page.ts';
+import { workspaceRoot } from './config.ts';
+import { log } from './log.ts';
+import { join } from 'node:path';
+import { originFor, hostForUrl, readListenerConfig, readRequiredEnv } from './listener.ts';
+
+const sealForWire = (store: MySqlChatStore, deviceId: string, body: string): Promise<string> =>
+  store.sealForDevice(deviceId, Buffer.from(JSON.stringify({ text: body }), 'utf8'));
+
+async function main(): Promise<void> {
+  loadEnvironment();
+  // Any interface may be bound: a self-hosted install often listens on 0.0.0.0 behind its own
+  // proxy. What is not optional is TLS in front of it, which the public URL rule enforces.
+  const development = process.env.NODE_ENV === 'development';
+  const { host, port: listenPort } = readListenerConfig('chat', development);
+  // dev:build keeps the development settings but serves the built tree, for a production-like check.
+  const serveBuilt = !development || process.env.CLOSECHAT_DEV_SERVE_BUILT === '1';
+
+  const wsPath = readRequiredEnv('CLOSECHAT_WS_PATH');
+  const adminPath = readRequiredEnv('CLOSECHAT_ADMIN_PATH');
+  const origin = development ? originFor(host, listenPort) : readRequiredEnv('CLOSECHAT_PUBLIC_URL');
+  if (!development && !origin.startsWith('https://')) throw new Error('Production public URL requires HTTPS');
+
+  const targets = resolveDatabaseTargets(process.env, false, ['business', 'keys']);
+  if (targets.some(target => target.client !== 'mysql')) throw new Error('聊天运行时需要 MySQL 仓储');
+  const business = mysqlPool(targets[0]!);
+  const keys = mysqlPool(targets[1]!);
+  const store = new MySqlChatStore(business, keys, readRequiredEnv('CLOSECHAT_MESSAGE_KEY'), readRequiredEnv('CLOSECHAT_KEK_KEY'));
+  const sessions = new ChatSessions(readRequiredEnv('CLOSECHAT_JWT_SIGNING_KEY'), readRequiredEnv('CLOSECHAT_JWT_REFRESH_KEY'));
+  const redis = createAdmissionRedis(readRequiredEnv('CLOSECHAT_REDIS_URL'));
+  const limiter = new AdmissionLimiter(redis, readRequiredEnv('CLOSECHAT_RATE_LIMIT_HMAC_KEY'), readRequiredEnv('CLOSECHAT_REDIS_PREFIX'));
+  const presence = new RedisPresence(redis, readRequiredEnv('CLOSECHAT_REDIS_PREFIX'));
+  const verifyCredentials = await createCredentialVerifier(business);
+  const handshake = new DeviceHandshake(loadServerKeys(readFileSync(readRequiredEnv('CLOSECHAT_RSA_KEY_FILE'), 'utf8')), store);
+  const gateway = new ChatGateway({
+    store, keys: store, presence,
+    auth: {
+      async resolve(token, deviceId) {
+        const claims = sessions.verifyAccess(token);
+        if (!claims || claims.deviceId !== deviceId) return null;
+        if (!(await store.isSessionActive(claims.sessionId, claims.sub, deviceId))) return null;
+        if (!(await store.hasActiveAuthKey(deviceId))) return null;
+        return { accountId: claims.sub };
+      },
+    },
+  });
+  const ingress = createChatIngress({
+    pool: business, registrationLimiter: limiter, sessions, sessionPorts: store,
+    verifyCredentials,
+    ensureDevice: (accountId, deviceId, label) => store.ensureDevice(accountId, deviceId, label),
+    handshake,
+    social: (ctx, claims) => handleSocial(ctx, {
+      pool: business,
+      store,
+      lookupLimit: (address, username) => limiter.lookup(address, username),
+      renameLimit: (accountId, consume) => limiter.usernameChange(accountId, consume),
+      presence: accountIds => presence.statusOfMany(accountIds),
+      events: { toAccount: (accountId, frame) => gateway.emit(accountId, frame) },
+      history: async (conversationId: string, query: HistoryQuery, deviceId: string) => {
+        const messages = await store.history(conversationId, query);
+        return Promise.all(messages.map(async message => ({
+          seq: message.seq,
+          ciphertext: await sealForWire(store, deviceId, message.body),
+          sender: message.sender_account_id,
+          at: message.created_at,
+        })));
+      },
+    }, claims),
+    authenticate: async (ctx) => {
+      const header = ctx.get('authorization') ?? '';
+      const claims = sessions.verifyAccess(header.startsWith('Bearer ') ? header.slice(7) : '');
+      if (!claims || !(await store.isSessionActive(claims.sessionId, claims.sub, claims.deviceId))) return null;
+      return claims;
+    },
+    wsPath, adminPath, secureCookies: !development,
+    // The client is part of this workspace; a packaged install can still point elsewhere.
+    ...(serveBuilt ? { webRoot: process.env.CLOSECHAT_WEB_ROOT?.trim() || join(workspaceRoot, 'packages', 'frontend', 'dist') } : {}),
+    devPage: () => devPage.current,
+  }, origin, gateway.handleUpgrade);
+
+  // Development serves the client from this listener: one port for page, API, WebSocket and
+  // hot reload, exactly like production. The built tree is used only for dev:build.
+  const devPage: { current?: DevPage } = {};
+  if (!serveBuilt) {
+    devPage.current = await startDevPage({
+      workspaceRoot,
+      frontendRoot: join(workspaceRoot, 'packages', 'frontend'),
+      entry: 'index.html',
+      configFile: join(workspaceRoot, 'packages', 'frontend', 'vite.config.ts'),
+      server: ingress,
+      port: listenPort,
+    });
+  }
+
+  let stopping: Promise<void> | undefined;
+  function stop(): Promise<void> {
+    stopping ??= (async () => {
+      const listener = ingress.listening ? new Promise<void>(resolve => ingress.close(() => resolve())) : Promise.resolve();
+      redis.disconnect();
+      await devPage.current?.close().catch(() => undefined);
+      await gateway.close();
+      await listener;
+      await Promise.allSettled([business.end(), keys.end()]);
+    })();
+    return stopping;
+  }
+  const signal = () => { void stop().catch(() => { process.exitCode = 1; }); };
+  process.once('SIGINT', signal);
+  process.once('SIGTERM', signal);
+
+  try {
+    const checked: string[] = [];
+    let schemaVersion = '';
+    for (const [role, target, pool] of [['business', targets[0]!, business], ['keys', targets[1]!, keys]] as const) {
+      if (target.client !== 'mysql') throw new Error('Invalid runtime database dialect');
+      const connection = await pool.getConnection();
+      try {
+        const [rows] = await connection.query('SELECT DATABASE() AS name, VERSION() AS version');
+        const info = (rows as Array<{ name: string; version: string }>)[0];
+        if (!info || info.name !== target.name) throw new Error('Unexpected database for ' + role);
+        const plan = planSchema('mysql', databaseSchema[role], await readMySqlSchema(connection, target.name));
+        if (plan.actions.length || plan.blockers.length) throw new Error('Database schema requires review: ' + role + ' · run pnpm db:plan');
+        checked.push(role + '=' + info.name + '@' + target.host + ':' + target.port);
+        schemaVersion = info.version;
+      } finally {
+        connection.release();
+      }
+    }
+    log('db', '← 结构一致', { target: checked.join(' · '), version: schemaVersion });
+    await redis.connect();
+    await redis.ping();
+    log('redis', '← 连接正常', { address: new URL(readRequiredEnv('CLOSECHAT_REDIS_URL')).host });
+    if (stopping) return;
+    await once(ingress.listen(listenPort, host), 'listening');
+    log('boot', '聊天 ↑', { address: hostForUrl(host) + ':' + listenPort, pid: process.pid, page: serveBuilt ? 'built' : 'dev', api: API_BASE_PATH, ws: wsPath });
+
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}
+
+main().catch((error) => {
+  log('error', 'startup failed', { reason: error instanceof Error ? error.message : 'unknown error' });
+  process.exitCode = 1;
+});

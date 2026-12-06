@@ -1,0 +1,55 @@
+/*
+ * Defines the versioned HTTP contract shared by browser clients and server routing.
+ * Route handlers import these values instead of building paths locally.
+ */
+export const API_BASE_PATH = '/api/v1';
+export const API_NAMESPACE = '/api';
+export const DEFAULT_WS_PATH = '/ws';
+export const DEFAULT_ADMIN_PATH = '/admin';
+
+export const EP = {
+  auth: {
+    register: API_BASE_PATH + '/auth/register',
+    login: API_BASE_PATH + '/auth/login',
+    refresh: API_BASE_PATH + '/auth/refresh',
+    logout: API_BASE_PATH + '/auth/logout',
+    handshake: API_BASE_PATH + '/auth/handshake',
+  },
+  profile: {
+    self: API_BASE_PATH + '/me/profile',
+    lookup: API_BASE_PATH + '/profiles/lookup',
+    byUsername: (username: string) => API_BASE_PATH + '/profiles/' + encodeURIComponent(username),
+  },
+  friends: {
+    list: API_BASE_PATH + '/friends',
+    requests: API_BASE_PATH + '/friends/requests',
+    request: API_BASE_PATH + '/friends/request',
+    accept: API_BASE_PATH + '/friends/accept',
+    reject: API_BASE_PATH + '/friends/reject',
+    remove: API_BASE_PATH + '/friends/remove',
+  },
+  conversations: {
+    list: API_BASE_PATH + '/conversations',
+    open: API_BASE_PATH + '/conversations',
+    messages: (conversationId: string) => API_BASE_PATH + '/conversations/' + encodeURIComponent(conversationId) + '/messages',
+    read: (conversationId: string) => API_BASE_PATH + '/conversations/' + encodeURIComponent(conversationId) + '/read',
+  },
+} as const;
+
+export const FRIEND_ROUTES = [EP.friends.list, EP.friends.requests, EP.friends.request, EP.friends.accept, EP.friends.reject, EP.friends.remove];
+
+export function pathWithin(path: string, base: string): boolean {
+  return path === base || path.startsWith(base + '/');
+}
+
+export function validateIngressPaths(wsPath: string, adminPath: string): void {
+  const valid = /^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/;
+  for (const path of [wsPath, adminPath]) {
+    if (!valid.test(path) || path.trim() !== path || [API_NAMESPACE, '/assets', '/health'].some(base => pathWithin(path, base))) {
+      throw new Error('Invalid or reserved ingress path');
+    }
+  }
+  if (pathWithin(wsPath, adminPath) || pathWithin(adminPath, wsPath) || pathWithin(wsPath, DEFAULT_ADMIN_PATH)) {
+    throw new Error('WebSocket and administration paths overlap');
+  }
+}

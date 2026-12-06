@@ -1,7 +1,9 @@
 /*
- * Defines account display rules and the minimum profile data each audience may receive.
- * The server supplies viewer identity and friendship from authenticated state.
+ * Defines canonical identity, profile updates, visibility projections and registration contracts.
+ * The server supplies viewer identity and relationship state from authenticated persistence.
  */
+import { z } from 'zod';
+
 export type Visibility = 'public' | 'friends' | 'self';
 export type Friendship = 'available' | 'friend' | 'pending';
 export type Presence = 'online' | 'offline' | 'unknown';
@@ -45,11 +47,60 @@ export interface DiscoveryResult {
   relationship: Friendship | 'self';
 }
 
+export const usernameRules = {
+  min: 1,
+  max: 39,
+  /** Changes allowed per account per rolling day; the counter lives in Redis. */
+  changesPerDay: 3,
+} as const;
+
+/**
+ * Usernames keep the case the owner typed; uniqueness is decided case-insensitively by the
+ * caller. Hyphens may separate runs of letters or digits but cannot lead, trail or double up.
+ */
 export function normalizeUsername(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const username = value.trim();
-  if (username.length < 3 || username.length > 39 || !/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(username)) return null;
-  return username.toLowerCase();
+  if (username.length < usernameRules.min || username.length > usernameRules.max) return null;
+  if (!/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(username)) return null;
+  return username;
+}
+
+export const registrationSchema = z.object({
+  username: z.string().transform((value, context) => {
+    const normalized = normalizeUsername(value);
+    if (!normalized) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: 'invalid_username' });
+      return z.NEVER;
+    }
+    return normalized;
+  }),
+  password: z.string().min(12, 'password_too_short').max(256, 'password_too_long'),
+  confirmation: z.string().min(1, 'confirmation_required'),
+  invitationCode: z.string().trim().min(12, 'invitation_required').max(256, 'invitation_invalid'),
+}).strict().superRefine((value, context) => {
+  if (value.password !== value.confirmation) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ['confirmation'], message: 'password_mismatch' });
+  }
+});
+
+export type RegistrationInput = z.infer<typeof registrationSchema>;
+
+export type InvitationState = {
+  digest: string;
+  remainingUses: number;
+  expiresAt: number | null;
+  revokedAt: number | null;
+};
+
+export type InvitationResult = 'valid' | 'missing' | 'expired' | 'exhausted' | 'revoked';
+
+export function inspectInvitation(invitation: InvitationState | null, now: number): InvitationResult {
+  if (!invitation) return 'missing';
+  if (invitation.revokedAt !== null) return 'revoked';
+  if (invitation.expiresAt !== null && invitation.expiresAt <= now) return 'expired';
+  if (invitation.remainingUses <= 0) return 'exhausted';
+  return 'valid';
 }
 
 export function createProfile(accountId: string, username: string, joinedAt: string): ProfileRecord {
@@ -62,12 +113,12 @@ export function createProfile(accountId: string, username: string, joinedAt: str
     joinedAt,
     avatar: null,
     privacy: {
-      profile: 'friends',
-      nickname: 'friends',
-      bio: 'self',
-      joinedAt: 'self',
+      profile: 'public',
+      nickname: 'public',
+      bio: 'public',
+      joinedAt: 'public',
       isSearchable: true,
-      sharesPresence: false,
+      sharesPresence: true,
     },
   };
 }
@@ -183,7 +234,9 @@ export function projectExactDiscovery(
   profile: ProfileRecord | null,
   viewer: ProfileViewer | null,
 ): DiscoveryResult | null {
-  if (!profile || !viewer || normalizeUsername(query) !== profile.username) return null;
+  // Exact match on the name, case-insensitive: "ALICE-DEV" finds "Alice-Dev", as on GitHub.
+  const asked = normalizeUsername(query);
+  if (!profile || !viewer || !asked || asked.toLowerCase() !== profile.username.toLowerCase()) return null;
   const isSelf = profile.accountId === viewer.accountId;
   if (!profile.privacy.isSearchable && !isSelf) return null;
   return { ...projectIdentity(profile), relationship: isSelf ? 'self' : viewer.friendship };
