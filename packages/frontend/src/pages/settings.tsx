@@ -5,7 +5,7 @@
 import { useState } from 'react';
 import { Button, Field, Input, Spinner, Text, makeStyles, tokens } from '@fluentui/react-components';
 import { ApiError, api, describeError } from '../api.ts';
-import { saveProfile, signOut } from '../session.ts';
+import { forgetFingerprint, rememberedFingerprint, saveProfile, signOut } from '../session.ts';
 import { sessionStore } from '../stores.ts';
 import { formatJoined } from '../format.ts';
 import { navigate } from '../router.tsx';
@@ -39,6 +39,7 @@ export function SettingsPage() {
   const [busy, setBusy] = useState(false);
   const [signOutOpen, setSignOutOpen] = useState(false);
   const [signOutBusy, setSignOutBusy] = useState(false);
+  const [fingerprint, setFingerprint] = useState<string | null>(() => rememberedFingerprint());
 
   const save = async () => {
     setBusy(true);
@@ -129,6 +130,18 @@ export function SettingsPage() {
             <Text size={200} className={styles.hint}>
               连接状态只在“消息”页顶部提示；断线时页面保留缓存，重连后自动补偿缺失消息与未读数。
             </Text>
+            <div className={styles.kv}>
+              <Text className={styles.key}>服务器指纹</Text>
+              <Text size={200} style={{ fontFamily: 'ui-monospace, Consolas, monospace', overflowWrap: 'anywhere' }}>
+                {fingerprint ?? '尚未记录（下次连接时记录）'}
+              </Text>
+            </div>
+            <Text size={200} className={styles.hint}>
+              首次连接时记住服务端公钥指纹，之后指纹变化会中止连接。服务器换过密钥时清除它，再重新登录。
+            </Text>
+            <div className={styles.actions}>
+              <Button appearance="secondary" onClick={() => { forgetFingerprint(); setFingerprint(null); }}>清除已记住的指纹</Button>
+            </div>
           </div>
         </section>
 

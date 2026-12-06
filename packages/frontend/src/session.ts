@@ -6,7 +6,7 @@
 import { performHandshake, pinnedFingerprint, type DeviceSession } from '@closechat/shared/client-crypto';
 import { ApiError, api, describeError, setAccessToken, type SessionIdentity, type UserProfile } from './api.ts';
 import { sessionStore } from './stores.ts';
-import { randomUuid } from './platform-crypto.ts';
+import { evaluateFingerprint, randomUuid } from './platform-crypto.ts';
 
 const deviceStoragePrefix = 'closechat.device.';
 const refreshIntervalMs = 10 * 60 * 1000;
@@ -28,14 +28,32 @@ export function deviceId(username: string): string {
   return created;
 }
 
+const fingerprintKey = 'closechat.server-fingerprint';
+
+function storedFingerprint(): string | null {
+  try { return localStorage.getItem(fingerprintKey); } catch { return null; }
+}
+
+/** Records the fingerprint on first contact and refuses a silent substitution afterwards. */
 async function handshake(): Promise<DeviceSession> {
-  const pinned = import.meta.env.VITE_CLOSECHAT_SERVER_RSA_KEY_DER as string | undefined;
-  if (!pinned) throw new Error('构建缺少服务器公钥 pin，无法完成设备握手');
   const material = await api.handshakeFingerprint();
-  const keys = await performHandshake(pinned, material.fingerprint, api.handshakeTransport);
-  const expected = await pinnedFingerprint(pinned);
-  if (expected !== material.fingerprint.toLowerCase()) throw new Error('服务器公钥指纹不匹配');
+  const decision = evaluateFingerprint(storedFingerprint(), material.fingerprint);
+  if (decision === 'changed') {
+    throw new Error('服务器公钥指纹与这台设备首次连接时不一致，连接已中止；如果确实换过密钥，请在设置里清除已记住的指纹');
+  }
+  // The pinned key is whatever this server published; trust comes from the first-use record
+  // and the fingerprint shown in settings, not from a value compiled into the build.
+  const keys = await performHandshake(material.public_key, material.fingerprint, api.handshakeTransport);
+  if (decision === 'first') {
+    try { localStorage.setItem(fingerprintKey, material.fingerprint.toLowerCase()); } catch { /* private mode */ }
+  }
   return keys;
+}
+
+export function rememberedFingerprint(): string | null { return storedFingerprint(); }
+
+export function forgetFingerprint(): void {
+  try { localStorage.removeItem(fingerprintKey); } catch { /* private mode */ }
 }
 
 async function enter(identity: SessionIdentity): Promise<void> {

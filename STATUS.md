@@ -2,6 +2,23 @@
 
 最新一轮写在最前，往下是更早的轮次，判据以最新一轮的证据为准。
 
+## 2026-12-06 公钥改为运行时下发，不再编译进前端
+
+之前把 `VITE_CLOSECHAT_SERVER_RSA_KEY_DER` 打进产物，等于要求每个部署者生成自己的密钥后重新编译客户端——对开源自部署项目是死路。现在：
+
+- `GET /api/v1/auth/handshake` 同时返回 `fingerprint` 与 `public_key`（SPKI DER base64），客户端运行时导入。
+- 浏览器首次连接记录指纹（`closechat.server-fingerprint`），之后指纹变化即中止连接并提示清除记录；`evaluateFingerprint()` 覆盖 first/match/changed。
+- `init-secrets.mjs` 不再写 `VITE_CLOSECHAT_SERVER_RSA_KEY_DER`，会删除旧键。
+- 私钥、`MESSAGE_KEY`、`KEK_KEY`、`JWT`、`ADMIN_SECRET` 始终只在服务器。
+
+代价说明：信任来自首次使用记录与设置里可核对的指纹，而不是编译期预置；这是开源自部署项目里唯一不强制重建客户端的做法。
+
+## 2026-12-06 密钥路径不再从别的机器带过来
+
+Ubuntu 上启动报 `ENOENT D:\my213\closechat\.local\keys\server-rsa.pem`：`secrets:init` 在 Windows 上把绝对路径写进了 `secrets.env`，整目录复制到服务器后路径原样跟过去。
+
+现在 `signingKeyFile()` 统一解析：相对路径以仓库根为基准；绝对路径存在才用，不存在回退到本机 `.local/keys/server-rsa.pem`；两者都没有才报错并给出生成命令。`secrets:init` 写入的也改成相对路径 `.local/keys/server-rsa.pem`。`tests/s0/local-paths.test.ts` 3 项通过。
+
 ## 2026-12-06 数据库 TLS 改为显式选择加一行警告
 
 `CLOSECHAT_DB_MYSQL_TLS=off` 之前在生产或公网地址上直接拒绝启动，等于把运维的明确配置挡在门外。现在只在回环之外发现 `off` 时打印一行 `[warn] 数据库连接不校验 TLS`（含目标与生效环境），其余照常启动；`CLOSECHAT_DB_MYSQL_TLS` 留空且无 CA 仍视为配置缺失并明确报错，避免"以为开了校验其实没开"。`tests/s0/database-tls.test.ts` 8 项通过。

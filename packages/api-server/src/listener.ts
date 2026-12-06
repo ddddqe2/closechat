@@ -21,8 +21,11 @@ const virtualAdapterName = /vEthernet|VMware|VirtualBox|Hyper-V|Loopback|Tailsca
 
 export function readRequiredEnv(name: string, env: NodeJS.ProcessEnv = process.env): string {
   const value = env[name]?.trim();
-  if (!value) throw new Error('Missing required environment variable ' + name);
-  return value;
+  if (value) return value;
+  const hint = name.includes('SECRET') || /KEY(_FILE)?$/.test(name)
+    ? ' —— 密钥材料缺失：运行 pnpm run secrets:init 生成 .local/secrets.env'
+    : '';
+  throw new Error('Missing required environment variable ' + name + hint);
 }
 
 export function readPort(name: string, env: NodeJS.ProcessEnv = process.env): number {

@@ -21,5 +21,20 @@ export function randomUuid(source: Pick<Crypto, 'randomUUID'> | undefined = glob
   return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20);
 }
 
+/**
+ * Fingerprint trust for a self-hosted server. The public key is not a build secret: baking it
+ * into the bundle would force every deployer to rebuild the client after generating their own
+ * key. The browser records the fingerprint it first saw and refuses a later substitution, which
+ * is the same trade TLS makes with a first-use trust decision, and the fingerprint stays
+ * visible in settings so it can be compared out of band.
+ */
+export function evaluateFingerprint(stored: string | null, received: string): 'first' | 'match' | 'changed' {
+  const seen = stored?.trim().toLowerCase() ?? '';
+  const next = received.trim().toLowerCase();
+  if (!next) throw new Error('服务器未提供公钥指纹');
+  if (!seen) return 'first';
+  return seen === next ? 'match' : 'changed';
+}
+
 export const insecureOriginMessage =
   '当前地址不是安全上下文，浏览器不提供加密接口。请用 https:// 打开，或在服务器本机用 localhost 打开。';

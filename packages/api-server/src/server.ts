@@ -3,7 +3,7 @@
  * client share a single listener. Administration runs as a separate entry point.
  */
 import { readFileSync } from 'node:fs';
-import { secretsFile } from './local-paths.ts';
+import { secretsFile, signingKeyFile } from './local-paths.ts';
 import { once } from 'node:events';
 import type { HistoryQuery } from '@closechat/shared/chat-store';
 import { mysqlPool, resolveDatabaseTargets } from './database.ts';
@@ -55,7 +55,7 @@ async function main(): Promise<void> {
   const limiter = new AdmissionLimiter(redis, readRequiredEnv('CLOSECHAT_RATE_LIMIT_HMAC_KEY'), readRequiredEnv('CLOSECHAT_REDIS_PREFIX'));
   const presence = new RedisPresence(redis, readRequiredEnv('CLOSECHAT_REDIS_PREFIX'));
   const verifyCredentials = await createCredentialVerifier(business);
-  const handshake = new DeviceHandshake(loadServerKeys(readFileSync(readRequiredEnv('CLOSECHAT_RSA_KEY_FILE'), 'utf8')), store);
+  const handshake = new DeviceHandshake(loadServerKeys(readFileSync(signingKeyFile(process.env.CLOSECHAT_RSA_KEY_FILE), 'utf8')), store);
   const gateway = new ChatGateway({
     store, keys: store, presence,
     auth: {

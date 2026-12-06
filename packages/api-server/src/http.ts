@@ -160,6 +160,7 @@ export function createChatApi(dependencies: ChatApiDependencies): Koa {
     if (path === EP.auth.handshake && ctx.method === 'GET' && dependencies.handshake) {
       ctx.body = { code: 0, message: 'ok', data: {
         fingerprint: dependencies.handshake.fingerprintHex(),
+        public_key: dependencies.handshake.publicKeyDer(),
       } };
       return;
     }

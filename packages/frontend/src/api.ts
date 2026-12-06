@@ -167,7 +167,7 @@ export const api = {
     await send<null>(EP.auth.logout, {});
     setAccessToken('');
   },
-  handshakeFingerprint: () => call<{ fingerprint: string }>(EP.auth.handshake),
+  handshakeFingerprint: () => call<{ fingerprint: string; public_key: string }>(EP.auth.handshake),
   handshakeTransport: {
     start: (clientNonce: string) => send<{ pq: string; serverNonce: string; salt: string; fingerprint: string }>(EP.auth.handshake + '/start', { client_nonce: clientNonce }),
     dh: (serverNonce: string, encryptedParams: string) => send<{ g: number; dhPrime: string; gA: string; sealed: string }>(EP.auth.handshake + '/dh', { server_nonce: serverNonce, encrypted_params: encryptedParams }),

@@ -114,6 +114,8 @@ interface PendingHandshake {
 
 export interface ServerKeyMaterial {
   publicKeyPem: string;
+  /** SPKI DER as base64: the client imports this at runtime instead of pinning a build. */
+  publicKeyDerBase64: string;
   privateKey: KeyObject;
   fingerprint: Buffer;
 }
@@ -127,6 +129,7 @@ export function loadServerKeys(privateKeyPem: string): ServerKeyMaterial {
   const der = publicKey.export({ type: 'spki', format: 'der' });
   return {
     publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    publicKeyDerBase64: der.toString('base64'),
     privateKey,
     fingerprint: createHash('sha256').update(der).digest().subarray(0, 4),
   };
@@ -150,6 +153,10 @@ export class DeviceHandshake {
 
   publicKeyPem(): string {
     return this.keys.publicKeyPem;
+  }
+
+  publicKeyDer(): string {
+    return this.keys.publicKeyDerBase64;
   }
 
   start(input: { clientNonce: string; accountId: string; deviceId: string }) {
