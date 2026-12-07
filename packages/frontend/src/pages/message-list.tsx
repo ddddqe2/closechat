@@ -1,0 +1,415 @@
+/*
+ * Renders the loaded history as a windowed list. Only the rows around the viewport are
+ * mounted, so a conversation of several thousand messages costs the same as a few dozen
+ * and typing never re-renders the timeline. Row heights are measured after mount and the
+ * scroll offset is corrected from the measurement, which keeps prepending, recall and
+ * late loads from shifting what the reader is looking at.
+ */
+import {
+  Fragment, forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
+} from 'react';
+import {
+  Button,
+  MenuItem, MenuList, MenuPopover, MenuTrigger, Spinner, makeStyles, mergeClasses, tokens,
+} from '@fluentui/react-components';
+import { ArrowReplyRegular, MoreHorizontalRegular } from '@fluentui/react-icons';
+import { placedImages, type ImageAttachment } from '@closechat/shared/protocol';
+import type { Conversation } from '../api.ts';
+import { useAppToast } from '../feedback.tsx';
+import { AppMenu } from '../surface-motion.tsx';
+import { AvatarView, EmptyState, ErrorState, LoadingState } from '../ui.tsx';
+import { formatClock, formatDayDivider, normalizeMessageEnding } from '../format.ts';
+import type { ChatTimeline, TimelineMessage } from './chat-timeline.ts';
+import { ImageFrame, ImageViewer } from './chat-images.tsx';
+import { buildDisplayRows, layoutRows, rowSequence, visibleRows, type DisplayRow } from './timeline-rows.ts';
+
+const useStyles = makeStyles({
+  scroller: {
+    // 滚动条常驻占位：宽度变化会让文字重新换行，行高跟着抖动，测出的高度就失去意义。
+    scrollbarGutter: 'stable', flexGrow: 1, overflowY: 'auto', minHeight: 0, padding: '0 16px',
+    overflowAnchor: 'none', position: 'relative',
+  },
+  measuredRow: { display: 'flex', flexDirection: 'column', paddingBottom: '8px' },
+  spacer: { flexShrink: 0 },
+  divider: { display: 'flex', justifyContent: 'center', margin: '8px 0 4px' },
+  dividerText: {
+    fontSize: tokens.fontSizeBase100, color: tokens.colorNeutralForeground3,
+    backgroundColor: tokens.colorNeutralBackground2, padding: '2px 8px', borderRadius: tokens.borderRadiusCircular,
+  },
+  hanchor: { display: 'flex', justifyContent: 'center', gap: '8px', flexWrap: 'wrap', padding: '4px 0' },
+  bubbleRow: { display: 'flex', alignSelf: 'flex-start', alignItems: 'flex-start', gap: '8px', maxWidth: 'min(92%, 36rem)' },
+  bubbleRowOwn: { alignSelf: 'flex-end', flexDirection: 'row-reverse' },
+  bubbleStack: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', minWidth: 0, width: 'fit-content' },
+  bubbleStackOwn: { alignItems: 'flex-end' },
+  avatarButton: { minWidth: '36px', width: '36px', height: '36px', padding: 0, flexShrink: 0 },
+  bubble: {
+    padding: '8px 12px', borderRadius: tokens.borderRadiusLarge, backgroundColor: tokens.colorNeutralBackground2,
+    whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: tokens.fontSizeBase300,
+    width: 'fit-content', maxWidth: '100%',
+  },
+  bubbleOwn: { backgroundColor: tokens.colorBrandBackground2, color: tokens.colorNeutralForeground1 },
+  bubbleMeta: { fontSize: tokens.fontSizeBase100, color: tokens.colorNeutralForeground3, marginTop: '2px', display: 'flex', gap: '6px', alignItems: 'center' },
+  retry: { fontSize: tokens.fontSizeBase100, color: tokens.colorPaletteRedForeground1, cursor: 'pointer', background: 'none', border: 'none', padding: 0, textDecoration: 'underline' },
+  messageActions: {
+    display: 'inline-flex', alignItems: 'center',
+    '@media (hover: hover) and (pointer: fine)': { opacity: 0 },
+    '@media (pointer: coarse), (max-width: 767px)': { display: 'none' },
+  },
+  messageInteractive: { ':hover': { '& .closechat-message-actions': { opacity: 1 } }, ':focus-within': { '& .closechat-message-actions': { opacity: 1 } } },
+  highlighted: { outline: '2px solid ' + tokens.colorBrandStroke1, outlineOffset: '3px', borderRadius: tokens.borderRadiusMedium },
+  systemActor: { border: 0, background: 'none', color: tokens.colorBrandForegroundLink, cursor: 'pointer', padding: 0, font: 'inherit' },
+  quote: {
+    display: 'flex', justifyContent: 'flex-start', gap: '6px', alignItems: 'center', lineHeight: '20px',
+    textAlign: 'start', width: '100%', minWidth: 0, maxWidth: '100%', fontSize: tokens.fontSizeBase200,
+    backgroundColor: tokens.colorNeutralBackgroundAlpha, padding: '2px 6px', marginBottom: '4px',
+  },
+  quoteName: { color: tokens.colorBrandForeground1, flexShrink: 0, fontWeight: tokens.fontWeightSemibold },
+  ellipsis: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
+  mediaCopy: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
+  bubbleImage: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '7px', padding: '9px', width: 'max-content', minWidth: 0 },
+});
+
+interface MessageRowProps {
+  message: TimelineMessage;
+  highlighted: boolean;
+  canReply: boolean;
+  canRecall: boolean;
+  recallPending: boolean;
+  accountId: string;
+  selfName: string;
+  selfAvatar: string | null;
+  peerName: string;
+  peerAvatar: string | null;
+  onProfile: (username: string) => void;
+  onReply: (message: TimelineMessage) => void;
+  onRecall: (seq: number) => void;
+  onRetry: (message: TimelineMessage) => void;
+  onCopy: (message: TimelineMessage) => void;
+  onQuoteJump: (sourceSeq: number, targetSeq: number) => void;
+  onOpenImage: (id: string, seq: number) => void;
+}
+
+/* 一行只按自己的数据重渲染：输入框里的每个字都不该碰到这里。 */
+const MessageRow = memo(function MessageRow(props: MessageRowProps) {
+  const { message, highlighted, recallPending, accountId, selfName, selfAvatar, peerName, peerAvatar } = props;
+  const styles = useStyles();
+  const own = message.own;
+  const name = own ? selfName : peerName;
+  const avatar = <Button appearance="subtle" className={styles.avatarButton} aria-label={'查看 ' + name + ' 的资料'}
+    disabled={!name} onClick={() => props.onProfile(name)}>
+    <AvatarView name={name} src={own ? selfAvatar : peerAvatar} size={32} />
+  </Button>;
+  const quote = message.reply_to;
+  const quoteName = quote?.sender_account_id === accountId ? selfName : peerName;
+  const quoteText = quote ? (quote.reply_media ? '[图片] ' : '') + quote.quote_text : '';
+  const images = placedImages(message);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuTarget, setMenuTarget] = useState<HTMLElement>();
+  const sent = message.status === 'sent';
+  function openFromBubble(bubble: HTMLElement) {
+    if (!sent) return;
+    bubble.focus({ preventScroll: true });
+    setMenuTarget(bubble);
+    setMenuOpen(true);
+  }
+  return <AppMenu open={menuOpen} onOpenChange={(_, data) => setMenuOpen(data.open)}
+    {...(menuTarget ? { positioning: { target: menuTarget } } : {})}>
+    <div className={mergeClasses(styles.bubbleRow, styles.messageInteractive, own && styles.bubbleRowOwn, highlighted && styles.highlighted)}
+      tabIndex={-1} data-seq={message.seq} data-row-key={message.key}>
+      {avatar}
+      <div className={mergeClasses(styles.bubbleStack, own && styles.bubbleStackOwn)}>
+        <div className={mergeClasses(styles.bubble, own && styles.bubbleOwn, images.length > 0 && styles.bubbleImage)}
+          tabIndex={sent ? 0 : undefined} aria-haspopup={sent ? 'menu' : undefined}
+          onClickCapture={event => {
+            if (!sent || !window.matchMedia('(pointer: coarse), (max-width: 767px)').matches) return;
+            if (event.target instanceof Element && event.target.closest('button:not([aria-label="查看大图"])')) return;
+            const selection = window.getSelection();
+            if (selection && !selection.isCollapsed) return;
+            event.preventDefault();
+            event.stopPropagation();
+            openFromBubble(event.currentTarget);
+          }} onKeyDown={event => {
+            if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'ContextMenu')) return;
+            event.preventDefault();
+            openFromBubble(event.currentTarget);
+          }}>
+          {quote ? <Button appearance="subtle" size="small" className={styles.quote} disabled={Boolean(message.reply_recalled)}
+            onClick={() => props.onQuoteJump(message.seq, quote.reply_to_msg_id)}>
+            <span className={styles.quoteName}>{quoteName}</span>
+            <span className={styles.ellipsis}>{message.reply_recalled ? '原消息已撤回 · ' : ''}{quoteText}</span>
+          </Button> : null}
+          {images.map(({ attachment, offset }, index) => {
+            const text = message.text.slice(images[index - 1]?.offset ?? 0, offset);
+            return <Fragment key={attachment.id}>
+              {text ? <span className={styles.mediaCopy}>{text}</span> : null}
+              {sent ? <ImageFrame attachment={attachment} onOpen={() => props.onOpenImage(attachment.id, message.seq)} />
+                : <ImageFrame attachment={attachment} />}
+            </Fragment>;
+          })}
+          {message.text.length > (images.at(-1)?.offset ?? 0) ? <span className={styles.mediaCopy}>
+            {message.text.slice(images.at(-1)?.offset ?? 0)}
+          </span> : null}
+        </div>
+        <div className={styles.bubbleMeta}>
+          <span>{formatClock(message.at)}</span>
+          {message.status === 'sending' ? <span>发送中</span> : null}
+          {message.status === 'failed' ? <button type="button" className={styles.retry} disabled={!props.canReply}
+            onClick={() => props.onRetry(message)}>发送失败，点击重试</button> : null}
+          {sent ? <span className={mergeClasses(styles.messageActions, 'closechat-message-actions')}>
+            <Button appearance="subtle" size="small" icon={<ArrowReplyRegular />} aria-label="回复" title="回复"
+              disabled={!props.canReply} onClick={() => props.onReply(message)} />
+            <MenuTrigger disableButtonEnhancement>
+              <Button appearance="subtle" size="small" icon={<MoreHorizontalRegular />} aria-label="更多消息操作"
+                onPointerDown={() => setMenuTarget(undefined)} onFocus={() => { if (!menuOpen) setMenuTarget(undefined); }} />
+            </MenuTrigger>
+          </span> : null}
+        </div>
+      </div>
+    </div>
+    <MenuPopover><MenuList>
+      <MenuItem disabled={!props.canReply} onClick={() => props.onReply(message)}>回复</MenuItem>
+      {message.text ? <MenuItem onClick={() => props.onCopy(message)}>复制</MenuItem> : null}
+      {images.map(({ attachment }, index) => <MenuItem key={attachment.id} onClick={() => props.onOpenImage(attachment.id, message.seq)}>
+        {images.length === 1 ? '查看大图' : '查看第 ' + (index + 1) + ' 张图片'}
+      </MenuItem>)}
+      {own ? <MenuItem disabled={!props.canRecall || recallPending} onClick={() => props.onRecall(message.seq)}>撤回</MenuItem> : null}
+    </MenuList></MenuPopover>
+  </AppMenu>;
+});
+
+interface NoticeRowProps {
+  row: Extract<DisplayRow, { kind: 'notice' }>;
+  selfName: string;
+  peerName: string;
+  onProfile: (username: string) => void;
+}
+
+const NoticeRow = memo(function NoticeRow({ row, selfName, peerName, onProfile }: NoticeRowProps) {
+  const styles = useStyles();
+  const name = row.own ? selfName : peerName;
+  if (row.system.kind === 'friend_added') return <div className={styles.divider} data-row-key={row.key} data-seq={row.seq} tabIndex={-1}>
+    <span className={styles.dividerText}>你们已成为好友</span>
+  </div>;
+  if (row.system.kind === 'not_friends') return <div className={styles.divider} data-row-key={row.key} data-seq={row.seq} tabIndex={-1}>
+    <span className={styles.dividerText}>发送失败，请先添加对方为好友</span>
+  </div>;
+  return <div className={styles.divider} data-row-key={row.key} data-seq={row.seq} tabIndex={-1}>
+    <span className={styles.dividerText}>
+      <button className={styles.systemActor} type="button" onClick={() => onProfile(name)}>{row.own ? '你' : name}</button>撤回了一条消息
+    </span>
+  </div>;
+});
+
+export interface MessageListHandle {
+  jumpTo(seq: number): void;
+  toBottom(): void;
+}
+
+export interface MessageListViewProps {
+  timeline: ChatTimeline;
+  conversation: Conversation;
+  accountId: string;
+  selfName: string;
+  selfAvatar: string | null;
+  peerName: string;
+  peerAvatar: string | null;
+  onProfile: (username: string) => void;
+  onReply: (message: TimelineMessage) => void;
+  onQuoteJump: (sourceSeq: number) => void;
+  canRecall: boolean;
+}
+
+export const MessageListView = forwardRef<MessageListHandle, MessageListViewProps>(function MessageListView(props, ref) {
+  const { timeline, conversation, accountId, selfName, selfAvatar, peerName, peerAvatar } = props;
+  const styles = useStyles();
+  const toast = useAppToast();
+  const container = useRef<HTMLDivElement>(null);
+  const heights = useRef(new Map<string, number>());
+  const [heightVersion, setHeightVersion] = useState(0);
+  const [viewport, setViewport] = useState({ top: 0, height: 0 });
+  const [target, setTarget] = useState<number>();
+  const [highlight, setHighlight] = useState<number>();
+  const [viewer, setViewer] = useState<{ id: string; seq: number; open: boolean }>();
+  const focusedTarget = useRef<number>();
+  const measuredWidth = useRef(0);
+  const lastScrollTop = useRef(0);
+  const glowTimer = useRef(0);
+  const timelineRef = useRef(timeline);
+  timelineRef.current = timeline;
+
+  const rows = useMemo(() => {
+    const body = buildDisplayRows(timeline.messages);
+    if (!body.length) return body;
+    const edge: DisplayRow = { kind: 'edge', edge: timeline.hasOlder ? 'older' : 'start',
+      key: 'edge:' + (timeline.hasOlder ? 'older' : 'start'), at: body[0]!.at, day: 0 };
+    return [edge, ...body];
+  }, [timeline.hasOlder, timeline.messages]);
+  const layout = useMemo(() => layoutRows(rows, heights.current), [heightVersion, rows]);
+  const committed = useRef<{ rows: typeof rows; layout: typeof layout }>();
+  const previous = committed.current;
+  const targetIndex = target === undefined ? -1 : rows.findIndex(row => rowSequence(row) === target);
+  let top = viewport.top;
+  if (targetIndex >= 0) {
+    top = layout.offsets[targetIndex]! - Math.max(0, (viewport.height - layout.heights[targetIndex]!) / 2);
+  } else if (timeline.following && !timeline.hasNewer) {
+    top = layout.total - viewport.height;
+  } else if (previous && previous.layout !== layout) {
+    const first = visibleRows(previous.layout, top, 1, 0).start;
+    const key = previous.rows[first]?.key;
+    const index = key === undefined ? -1 : rows.findIndex(row => row.key === key);
+    if (index >= 0) top += layout.offsets[index]! - previous.layout.offsets[first]!;
+  }
+  top = Math.max(0, Math.min(top, layout.total - viewport.height));
+  const slice = visibleRows(layout, top, viewport.height);
+  const visible = rows.slice(slice.start, slice.end);
+
+  const jumpTo = useCallback((seq: number) => {
+    focusedTarget.current = undefined;
+    setTarget(seq);
+    timelineRef.current.locate(seq);
+  }, []);
+
+  useImperativeHandle(ref, () => ({
+    jumpTo,
+    toBottom() {
+      setTarget(undefined);
+      if (timelineRef.current.hasNewer) void timelineRef.current.load('latest');
+      else timelineRef.current.follow(true);
+    },
+  }), [jumpTo]);
+
+  const readViewport = useCallback((element: HTMLElement) => {
+    const top = element.scrollTop;
+    const height = element.clientHeight;
+    setViewport(previous => previous.top === top && previous.height === height ? previous : { top, height });
+  }, []);
+
+  function scrolled(): void {
+    const element = container.current;
+    if (!element) return;
+    readViewport(element);
+    const movement = element.scrollTop - lastScrollTop.current;
+    lastScrollTop.current = element.scrollTop;
+    if (movement !== 0) timeline.scroll(element, movement);
+  }
+
+  useLayoutEffect(() => {
+    const element = container.current;
+    if (!element) return;
+    committed.current = { rows, layout };
+    if (Math.abs(element.scrollTop - top) > 1) {
+      element.scrollTop = top;
+    }
+    lastScrollTop.current = element.scrollTop;
+    readViewport(element);
+  }, [layout, readViewport, rows, top]);
+
+  useLayoutEffect(() => {
+    const element = container.current;
+    if (!element) return;
+    const mounted = element.querySelectorAll<HTMLElement>('[data-timeline-row]');
+    const measure = () => {
+      let changed = false;
+      if (measuredWidth.current !== element.clientWidth) {
+        measuredWidth.current = element.clientWidth;
+        heights.current.clear();
+        changed = true;
+      }
+      for (const node of mounted) {
+        const key = node.dataset.timelineRow!;
+        const height = node.getBoundingClientRect().height;
+        if (height > 0 && heights.current.get(key) !== height) {
+          heights.current.set(key, height);
+          changed = true;
+        }
+      }
+      if (changed) setHeightVersion(version => version + 1);
+    };
+    measure();
+    const observer = new ResizeObserver(() => { measure(); readViewport(element); });
+    observer.observe(element);
+    for (const node of mounted) observer.observe(node);
+    return () => observer.disconnect();
+  }, [readViewport, rows, slice.start, slice.end]);
+
+  useEffect(() => {
+    const keys = new Set(rows.map(row => row.key));
+    for (const key of heights.current.keys()) if (!keys.has(key)) heights.current.delete(key);
+  }, [rows]);
+
+  useLayoutEffect(() => {
+    if (target === undefined) return;
+    if (targetIndex < 0) {
+      if (timeline.pageError?.direction === 'around') setTarget(undefined);
+      return;
+    }
+    const node = container.current?.querySelector<HTMLElement>('[data-seq="' + target + '"]');
+    if (!node) return;
+    if (focusedTarget.current !== target) {
+      focusedTarget.current = target;
+      node.focus({ preventScroll: true });
+      setHighlight(target);
+      window.clearTimeout(glowTimer.current);
+      glowTimer.current = window.setTimeout(() => setHighlight(undefined), 1500);
+    }
+    // The next layout incorporates the target's measured height before releasing the jump.
+    if (heights.current.get(rows[targetIndex]!.key) === layout.heights[targetIndex]) setTarget(undefined);
+  }, [layout, rows, target, targetIndex, timeline.pageError]);
+
+  useEffect(() => () => window.clearTimeout(glowTimer.current), []);
+
+  const callbacks = useMemo(() => ({
+    retry: (message: TimelineMessage) => { if (message.command) timelineRef.current.send(message.command, message, message.clientMsgId); },
+    recall: (seq: number) => timelineRef.current.requestRecall(seq),
+    copy: (message: TimelineMessage) => {
+      void navigator.clipboard.writeText(normalizeMessageEnding(message.text, true)).then(() => toast.success('已复制消息'))
+        .catch(() => toast.notify('error', '复制失败', '浏览器没有授予剪贴板权限'));
+    },
+    openImage: (id: string, seq: number) => setViewer({ id, seq, open: true }),
+    quote: (sourceSeq: number, targetSeq: number) => { props.onQuoteJump(sourceSeq); jumpTo(targetSeq); },
+  }), [jumpTo, props.onQuoteJump, toast]);
+
+  function renderRow(row: DisplayRow) {
+    if (row.kind === 'edge') {
+      return <div key={row.key} className={row.edge === 'older' ? styles.hanchor : styles.divider} data-row-key={row.key}>
+        {row.edge === 'older'
+          ? <Button size="small" appearance="secondary" disabled={Boolean(timeline.busy)} onClick={() => void timeline.load('older')}
+            icon={timeline.busy === 'older' ? <Spinner size="tiny" /> : null}>加载更早的消息</Button>
+          : <span className={styles.dividerText}>没有更多</span>}
+      </div>;
+    }
+    if (row.kind === 'divider') return <div key={row.key} className={styles.divider} data-row-key={row.key}>
+      <span className={styles.dividerText}>{formatDayDivider(row.at)}</span>
+    </div>;
+    if (row.kind === 'notice') return <NoticeRow key={row.key} row={row}
+      selfName={selfName} peerName={peerName} onProfile={props.onProfile} />;
+    return <MessageRow key={row.key} message={row.message} highlighted={highlight === row.message.seq}
+      canReply={conversation.is_friend} canRecall={props.canRecall} recallPending={timeline.recallPending === row.message.seq}
+      accountId={accountId} selfName={selfName} selfAvatar={selfAvatar} peerName={peerName} peerAvatar={peerAvatar}
+      onProfile={props.onProfile} onReply={props.onReply} onRecall={callbacks.recall} onRetry={callbacks.retry}
+      onCopy={callbacks.copy} onQuoteJump={callbacks.quote} onOpenImage={callbacks.openImage} />;
+  }
+
+  useEffect(() => {
+    if (viewer && timeline.messages.some(message => message.seq === viewer.seq && message.is_recalled)) setViewer(undefined);
+  }, [timeline.messages, viewer]);
+
+  const empty = timeline.phase === 'ready' && timeline.messages.length === 0;
+
+  return <>
+    <div className={styles.scroller} ref={container} onScroll={scrolled} aria-label="消息历史" aria-busy={Boolean(timeline.busy)}>
+      {timeline.phase === 'loading' ? <LoadingState label="正在加载历史" /> : null}
+      {timeline.phase === 'error' ? <ErrorState message={timeline.problem || '历史消息加载失败'} onRetry={() => void timeline.load('latest')} /> : null}
+      {empty ? <EmptyState title="发条消息开始聊天" description={conversation.is_friend ? '按 Enter 发送，Shift+Enter 换行' : '重新成为好友后才能发送'} /> : null}
+      {slice.top > 0 ? <div className={styles.spacer} style={{ height: slice.top }} aria-hidden /> : null}
+      {visible.map(row => <div key={row.key} className={styles.measuredRow} data-timeline-row={row.key}>
+        {renderRow(row)}
+      </div>)}
+      {slice.bottom > 0 ? <div className={styles.spacer} style={{ height: slice.bottom }} aria-hidden /> : null}
+    </div>
+    {timeline.pageError ? <ErrorState message={timeline.pageError.message}
+      onRetry={() => { const error = timeline.pageError!; if (error.direction === 'around') setTarget(error.seq); void timeline.load(error.direction, error.seq); }} /> : null}
+    {viewer ? <ImageViewer key={viewer.id} id={viewer.id} open={viewer.open}
+      onClose={() => setViewer({ ...viewer, open: false })} onExited={() => setViewer(undefined)} /> : null}
+  </>;
+});

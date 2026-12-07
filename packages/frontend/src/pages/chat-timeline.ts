@@ -5,7 +5,7 @@
  * Scrolling, measurement and centring belong to the list component; this hook only
  * answers which rows are loaded and which direction still has pages.
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { base64ToBytes, openMessage, type DeviceSession } from '@closechat/shared/client-crypto';
 import type { MessageContent, SendMessageBody, ServerFrame } from '@closechat/shared/protocol';
 import { api, describeError, type HistoryMessage } from '../api.ts';
@@ -28,8 +28,9 @@ export interface TimelineMessage extends MessageContent {
 type Direction = 'latest' | 'older' | 'newer' | 'around';
 
 export function resolveImagePreview(width: number, height: number): { width: number; ratio: number } {
-  const ratio = width > 0 && height > 0 && Number.isFinite(width / height) ? Math.max(0.65, Math.min(2.2, width / height)) : 1;
-  return { width: Math.min(280, 216 * ratio), ratio };
+  const sourceRatio = width > 0 && height > 0 && Number.isFinite(width / height) ? width / height : 1;
+  const ratio = Math.max(2 / 7, Math.min(7 / 2, sourceRatio));
+  return { width: Math.min(320, 390 * ratio, Math.sqrt(58_000 * ratio)), ratio };
 }
 const pendingTimeoutMs = 8000;
 const maxLiveBuffer = 200;
@@ -261,30 +262,19 @@ export function useChatTimeline(conversationId: string, accountId: string, keys:
     };
   }, [conversationId, decode, flushLive, load, reportProblem, socket]);
 
-  // 程序化滚动（居中、贴底、换页）会自己触发 scroll 事件，这段时间内不把位移当成用户意图。
-  const ignoreScrollUntil = useRef(0);
-
-  /**
-   * Scroll input from the list: pagination at both ends, follow detection and read
-   * receipts. The element is read rather than stored so the list owns its own node.
-   */
-  function scroll(element: HTMLElement): void {
+  function scroll(element: HTMLElement, movement: number): void {
     const remaining = element.scrollHeight - element.scrollTop - element.clientHeight;
-    follow(remaining < 48);
-    if (!pageError && performance.now() - ignoreScrollUntil.current > 200) {
-      if (element.scrollTop < 96) void load('older');
-      if (remaining < 96) void load('newer');
+    follow(!bounds.current.newer && remaining < 48);
+    if (!pageError) {
+      if (movement < 0 && element.scrollTop < 96) void load('older');
+      if (movement > 0 && remaining < 96) void load('newer');
     }
     reportRead();
   }
 
-  /** True when the target sequence is already inside the loaded window. */
-  function locate(seq: number): boolean {
-    const window = bounds.current;
-    if (window.loaded && seq >= window.first && seq <= window.last) { follow(false); return true; }
+  function locate(seq: number): void {
     follow(false);
-    void load('around', seq);
-    return false;
+    if (!windowRows.some(row => row.seq === seq)) void load('around', seq);
   }
 
   function send(command: SendMessageBody, content: MessageContent, clientMsgId?: string): boolean {
@@ -305,7 +295,6 @@ export function useChatTimeline(conversationId: string, accountId: string, keys:
     setPendingRows(previous => [...previous.filter(row => row.clientMsgId !== id), pending]);
     if (bounds.current.newer) void load('latest');
     else follow(true);
-    ignoreScrollUntil.current = performance.now();
     return true;
   }
 
@@ -323,12 +312,13 @@ export function useChatTimeline(conversationId: string, accountId: string, keys:
     } catch { reportProblem('连接尚未就绪，请重试'); }
   }
 
-  const messages = hasNewer ? windowRows : [...windowRows, ...pendingRows];
-  useEffect(() => { reportRead(); }, [messages, reportRead]);
+  // 稳定的数组身份：列表的投影与行布局以它做记忆化，不能每帧都换新数组。
+  const messages = useMemo(() => hasNewer ? windowRows : [...windowRows, ...pendingRows], [hasNewer, pendingRows, windowRows]);
+  useEffect(() => { reportRead(); }, [isFollowing, messages, reportRead]);
 
   return { messages, phase, problem, problemKind, notice, clearNotice: () => setNotice(''),
     pageError, busy, hasOlder, hasNewer, following: isFollowing, follow, scroll, load, locate, send,
-    requestRecall, recallPending, ignoreScrollUntil };
+    requestRecall, recallPending };
 }
 
 export type ChatTimeline = ReturnType<typeof useChatTimeline>;

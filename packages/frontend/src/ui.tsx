@@ -4,16 +4,17 @@
  * instead of defining one-off chrome, so width, spacing and theme stay consistent.
  */
 import { AppDialog, AppMenu } from './surface-motion.tsx';
-import { useState, type ComponentProps, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import type { AvatarSize } from '@fluentui/react-components';
 import {
   Avatar, Badge, Button, Input, DialogActions, DialogBody, DialogContent, DialogSurface, DialogTitle,
-  MenuItemRadio, MenuList, MenuPopover, MenuTrigger, Spinner, Text, Title2, makeStyles, mergeClasses, tokens,
+  MenuItem, MenuItemRadio, MenuList, MenuPopover, MenuTrigger, Spinner, Text, Title2, Tooltip, makeStyles, mergeClasses, tokens,
 } from '@fluentui/react-components';
-import { EyeRegular, EyeOffRegular, WeatherMoonRegular, WeatherSunnyRegular, ChatRegular, PeopleRegular, SettingsRegular, SignOutRegular } from '@fluentui/react-icons';
+import { EyeRegular, EyeOffRegular, WeatherMoonRegular, WeatherSunnyRegular, ChatRegular, PeopleRegular, SettingsRegular, SignOutRegular, ChevronLeftRegular, ChevronRightRegular } from '@fluentui/react-icons';
 import { useThemeMode, type ThemeMode } from './theme.tsx';
 import { Link } from './router.tsx';
 import { initials } from './format.ts';
+import { desktopLayout, useLayoutPreference } from './ui-preferences/layout.ts';
 
 const useAuthStyles = makeStyles({
   root: {
@@ -171,12 +172,76 @@ export function ConfirmDialog({ open, options, onConfirm, onCancel }: {
   );
 }
 
+// A canceled drag discards its preview. Only a completed drag or keyboard step commits a preference.
+export function usePaneResize(value: number, commit: (value: number) => void,
+  readStart: () => { value: number; unitsPerPixel: number }, clamp: (value: number) => number, axis: 'x' | 'y', step: number) {
+  const [preview, setPreview] = useState<number>();
+  const drag = useRef<{ pointer: number; origin: number; value: number; unitsPerPixel: number; changed: boolean }>();
+  const restoreBody = useRef<() => void>();
+  useEffect(() => () => restoreBody.current?.(), []);
+  const readPosition = (event: React.PointerEvent) => axis === 'x' ? event.clientX : -event.clientY;
+  const reset = () => {
+    drag.current = undefined;
+    restoreBody.current?.();
+    restoreBody.current = undefined;
+    setPreview(undefined);
+  };
+  return { value: preview ?? value, handle: {
+    onPointerDown(event: React.PointerEvent<HTMLDivElement>) {
+      if (event.button !== 0 || drag.current) return;
+      event.preventDefault();
+      event.currentTarget.focus({ preventScroll: true });
+      drag.current = { ...readStart(), pointer: event.pointerId, origin: readPosition(event), changed: false };
+      event.currentTarget.setPointerCapture(event.pointerId);
+      const body = document.body.style;
+      const { cursor, userSelect } = body;
+      body.cursor = axis === 'x' ? 'ew-resize' : 'ns-resize';
+      body.userSelect = 'none';
+      restoreBody.current = () => { body.cursor = cursor; body.userSelect = userSelect; };
+    },
+    onPointerMove(event: React.PointerEvent<HTMLDivElement>) {
+      const active = drag.current;
+      if (!active || active.pointer !== event.pointerId) return;
+      const delta = readPosition(event) - active.origin;
+      active.changed ||= delta !== 0;
+      if (active.changed) setPreview(clamp(active.value + delta * active.unitsPerPixel));
+    },
+    onPointerUp(event: React.PointerEvent<HTMLDivElement>) {
+      const active = drag.current;
+      if (!active || active.pointer !== event.pointerId) return;
+      const delta = readPosition(event) - active.origin;
+      if (active.changed || delta) commit(clamp(active.value + delta * active.unitsPerPixel));
+      reset();
+    },
+    onPointerCancel: reset,
+    onLostPointerCapture: reset,
+    onKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+      const increase = axis === 'x' ? 'ArrowRight' : 'ArrowUp';
+      const decrease = axis === 'x' ? 'ArrowLeft' : 'ArrowDown';
+      if (event.key !== increase && event.key !== decrease) return;
+      event.preventDefault();
+      commit(clamp(readStart().value + (event.key === increase ? step : -step)));
+    },
+  } };
+}
+
+const desktop = '@media ' + desktopLayout;
 const useShellStyles = makeStyles({
   root: {
     display: 'grid', gridTemplateColumns: '260px minmax(0, 1fr)', height: '100vh',
     backgroundColor: tokens.colorNeutralBackground1, color: tokens.colorNeutralForeground1,
     '@media (max-width: 720px)': { gridTemplateColumns: '1fr', gridTemplateRows: 'auto minmax(0, 1fr)' },
   },
+  railRoot: { [desktop]: { gridTemplateColumns: '62px minmax(0, 1fr)' } },
+  desktopMotion: { [desktop]: { transitionProperty: 'grid-template-columns', transitionDuration: '160ms', transitionTimingFunction: 'ease' },
+    '@media (prefers-reduced-motion: reduce)': { transitionDuration: '0ms' } },
+  brandActions: { display: 'flex', alignItems: 'center', flexShrink: 0 },
+  collapseButton: { display: 'none', [desktop]: { display: 'inline-flex' } },
+  railBrand: { [desktop]: { paddingInline: '8px', justifyContent: 'center' } },
+  railText: { [desktop]: { display: 'none' } },
+  railLink: { [desktop]: { position: 'relative', justifyContent: 'center', paddingInline: 0 } },
+  railBadge: { [desktop]: { position: 'absolute', insetInlineEnd: '2px', top: '-1px' } },
+  railAccount: { [desktop]: { paddingInline: '8px', justifyContent: 'center' } },
   sidebar: {
     display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0,
     borderRight: '1px solid ' + tokens.colorNeutralStroke2, backgroundColor: tokens.colorNeutralBackground2,
@@ -191,12 +256,11 @@ const useShellStyles = makeStyles({
     ':hover': { backgroundColor: tokens.colorNeutralBackground2Hover },
   },
   navItemActive: { backgroundColor: tokens.colorNeutralBackground1Selected, fontWeight: tokens.fontWeightSemibold },
-  navLabel: { display: 'flex', alignItems: 'center', gap: '8px' },
+  navLabel: { display: 'flex', alignItems: 'center', gap: '8px',
+    [desktop]: { '& > svg': { width: '1.2em', height: '1.2em', flexShrink: 0 } } },
   spacer: { flexGrow: 1 },
-  account: {
-    display: 'flex', alignItems: 'center', gap: '8px', padding: '12px 16px',
-    borderTop: '1px solid ' + tokens.colorNeutralStroke2, minWidth: 0,
-  },
+  account: { borderTop: '1px solid ' + tokens.colorNeutralStroke2, minWidth: 0, padding: '4px 0' },
+  accountTrigger: { display: 'flex', width: '100%', justifyContent: 'flex-start', gap: '8px', padding: '8px 16px', textAlign: 'start', minWidth: 0 },
   accountText: { display: 'flex', flexDirection: 'column', minWidth: 0 },
   accountName: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   main: { minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' },
@@ -214,39 +278,55 @@ export function AppShell({ section, unread, pendingRequests, account, onSignOut,
   children: ReactNode;
 }) {
   const styles = useShellStyles();
+  const [collapsed, setCollapsed] = useLayoutPreference('sidebarCollapsed');
+  const collapseLabel = collapsed ? '展开侧栏' : '折叠侧栏';
   const items: Array<{ key: Section; to: string; label: string; icon: ReactNode; badge?: number }> = [
     { key: 'messages', to: '/messages', label: '消息', icon: <ChatRegular />, badge: unread },
     { key: 'friends', to: '/friends', label: '好友', icon: <PeopleRegular />, badge: pendingRequests },
     { key: 'settings', to: '/settings', label: '设置', icon: <SettingsRegular /> },
   ];
   return (
-    <div className={styles.root}>
-      <aside className={styles.sidebar}>
-        <div className={styles.brand}>
-          <Text weight="semibold">CloseChat</Text>
-          <ThemeToggle />
+    <div className={mergeClasses(styles.root, styles.desktopMotion, collapsed && styles.railRoot)}>
+      <aside className={styles.sidebar} aria-label="导航侧栏" data-sidebar-collapsed={collapsed}>
+        <div className={mergeClasses(styles.brand, collapsed && styles.railBrand)}>
+          <Text weight="semibold" className={collapsed ? styles.railText : undefined}>CloseChat</Text>
+          <div className={styles.brandActions}>
+            <span className={collapsed ? styles.railText : undefined}><ThemeToggle /></span>
+            <Tooltip content={collapseLabel} relationship="label">
+              <Button className={styles.collapseButton} appearance="subtle" aria-label={collapseLabel} aria-expanded={!collapsed}
+                icon={collapsed ? <ChevronRightRegular /> : <ChevronLeftRegular />} onClick={() => setCollapsed(!collapsed)} />
+            </Tooltip>
+          </div>
         </div>
         <nav className={mergeClasses(styles.nav, styles.narrowNav)} aria-label="主导航">
           {items.map(item => (
-            <Link key={item.key} to={item.to} className={mergeClasses(styles.navItem, section === item.key && styles.navItemActive)}>
+            <Link key={item.key} to={item.to} label={item.label} current={section === item.key}
+              className={mergeClasses(styles.navItem, section === item.key && styles.navItemActive, collapsed && styles.railLink)}>
               <span className={styles.navLabel}>
                 {item.icon}
-                <span aria-current={section === item.key ? 'page' : undefined}>{item.label}</span>
+                <span className={collapsed ? styles.railText : undefined}>{item.label}</span>
               </span>
-              {item.badge ? <Badge size="small" appearance="filled">{item.badge > 99 ? '99+' : item.badge}</Badge> : null}
+              {item.badge ? <Badge size="small" appearance="filled" className={collapsed ? styles.railBadge : undefined}>{item.badge > 99 ? '99+' : item.badge}</Badge> : null}
             </Link>
           ))}
         </nav>
         <div className={styles.spacer} />
         <div className={styles.account}>
-          <AvatarView name={account.nickname || account.username} src={account.avatar} size={32} />
-          <div className={styles.accountText}>
-            <Text className={styles.accountName} weight="semibold">{account.username}</Text>
-            {account.nickname && account.nickname !== account.username
-              ? <Text size={100} className={styles.accountName} style={{ color: tokens.colorNeutralForeground3 }}>{account.nickname}</Text>
-              : null}
-          </div>
-          <Button appearance="secondary" size="small" icon={<SignOutRegular />} onClick={onSignOut}>退出</Button>
+          <AppMenu positioning={{ position: 'above', align: 'start' }}>
+            <MenuTrigger disableButtonEnhancement>
+              <Button appearance="subtle" className={mergeClasses(styles.accountTrigger, collapsed && styles.railAccount)} aria-label="账户菜单">
+                <AvatarView name={account.nickname || account.username} src={account.avatar} size={32} />
+                <span className={mergeClasses(styles.accountText, collapsed && styles.railText)}>
+                  <Text className={styles.accountName} weight="semibold">{account.username}</Text>
+                  {account.nickname && account.nickname !== account.username
+                    ? <Text size={100} className={styles.accountName}>{account.nickname}</Text> : null}
+                </span>
+              </Button>
+            </MenuTrigger>
+            <MenuPopover><MenuList>
+              <MenuItem icon={<SignOutRegular />} onClick={onSignOut}>退出登录</MenuItem>
+            </MenuList></MenuPopover>
+          </AppMenu>
         </div>
       </aside>
       <main className={styles.main}>{children}</main>

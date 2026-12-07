@@ -1,0 +1,329 @@
+/*
+ * Owns the bottom split pane, browser editing selection and staged image files.
+ * The editable DOM belongs to the browser so React updates never interrupt IME or move the caret.
+ * Images are atomic editor nodes and are serialized with UTF-16 offsets on send.
+ */
+import { useEffect, useRef, useState, type ClipboardEvent, type CSSProperties } from 'react';
+import { Button, Spinner, Text, makeStyles, tokens } from '@fluentui/react-components';
+import { DismissRegular, ImageRegular } from '@fluentui/react-icons';
+import { MAX_IMAGE_UPLOAD_BYTES, MAX_MESSAGE_IMAGES, MAX_MESSAGE_TEXT, type ImageAttachment,
+  type MessageContent, type MessageReplyHeader, type SendMessageBody } from '@closechat/shared/protocol';
+import { api, ApiError } from '../api.ts';
+import { useAppToast } from '../feedback.tsx';
+import { normalizeMessageEnding } from '../format.ts';
+import { prepareAndUploadImage } from '../image-upload.ts';
+
+import { croppedPreviewImage, previewSize } from './chat-images.tsx';
+
+import { usePaneResize } from '../ui.tsx';
+import { composerHeightBounds, useLayoutPreference } from '../ui-preferences/layout.ts';
+
+const desktopPreviewScale = 0.28;
+const mobilePreviewScale = 0.22;
+const draftPreviewFrame = { position: 'relative', width: 'var(--preview-width)', aspectRatio: 'var(--preview-ratio)',
+  overflow: 'hidden', borderRadius: tokens.borderRadiusMedium, backgroundColor: tokens.colorNeutralBackground3 } as const;
+const draftPreviewImage = { ...croppedPreviewImage, position: 'absolute', inset: 0 } as const;
+
+const mobileQuery = '(max-width: 767px)';
+const narrow = '@media ' + mobileQuery;
+const minimumHeight = composerHeightBounds.min;
+const minimumHistory = 130;
+const useStyles = makeStyles({
+  pane: { position: 'relative', flexShrink: 0, display: 'flex', flexDirection: 'column',
+    height: 'var(--chat-composer-height)', minHeight: minimumHeight + 'px', maxHeight: '65dvh', borderTop: '1px solid ' + tokens.colorNeutralStroke2,
+    [narrow]: { height: 'auto', minHeight: 0, maxHeight: '42dvh' } },
+  split: { position: 'absolute', zIndex: 1, insetInline: 0, top: '-5px', height: '9px', cursor: 'ns-resize', touchAction: 'none',
+    ':focus-visible': { outline: '1px solid ' + tokens.colorBrandStroke1, outlineOffset: '-2px' },
+    [narrow]: { display: 'none' } },
+  editing: { display: 'grid', flex: '1 1 auto', minHeight: 0, minWidth: 0, gap: '4px 8px', padding: '2px 12px 8px',
+    gridTemplateAreas: '"tools tools" "editor send"', gridTemplateColumns: 'minmax(0, 1fr) auto', gridTemplateRows: 'auto minmax(0, 1fr)',
+    [narrow]: { paddingTop: '8px', gridTemplateAreas: '"tools editor send"', gridTemplateColumns: 'auto minmax(0, 1fr) auto', gridTemplateRows: 'minmax(0, 1fr)', alignItems: 'end' } },
+  tools: { gridArea: 'tools', justifySelf: 'start', [narrow]: { width: '36px', minWidth: '36px', height: '36px', padding: 0 } },
+  send: { gridArea: 'send', alignSelf: 'end', whiteSpace: 'nowrap', [narrow]: { height: '36px' } },
+  editor: { gridArea: 'editor', minWidth: 0, minHeight: 0, overflowY: 'auto', overflowWrap: 'anywhere', whiteSpace: 'pre-wrap',
+    lineHeight: '22px', padding: '2px 0', caretColor: tokens.colorNeutralForeground1, outline: 'none',
+    '& [data-draft-image]': { ...draftPreviewFrame, display: 'inline-block', verticalAlign: 'baseline',
+      maxWidth: '100%', marginInlineEnd: '5px' },
+    '& [data-draft-image] img': { ...draftPreviewImage, pointerEvents: 'none' },
+    [narrow]: { boxSizing: 'border-box', minHeight: '36px', maxHeight: '24dvh', lineHeight: '20px', padding: '7px 8px',
+      border: '1px solid ' + tokens.colorNeutralStroke1, borderRadius: tokens.borderRadiusMedium,
+      '& [data-draft-image]': { display: 'none' } } },
+  attachmentStrip: { display: 'flex', alignItems: 'flex-start', flexShrink: 0, gap: '6px', overflowX: 'auto', padding: '4px 12px',
+    '&:not(:has([data-shelf-image]))': { display: 'none', [narrow]: { display: 'flex' } },
+    '& > :not([data-shelf-image])': { display: 'none', [narrow]: { display: 'block' } } },
+  attachmentTile: { ...draftPreviewFrame, flex: 'none' },
+  attachmentImage: draftPreviewImage,
+  removeImage: { position: 'absolute', top: 0, insetInlineEnd: 0, minWidth: '24px', minHeight: '24px', width: '24px', height: '24px', padding: 0 },
+  accessory: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, padding: '0 12px', backgroundColor: tokens.colorNeutralBackground2 },
+  quoteName: { color: tokens.colorBrandForeground1, fontWeight: tokens.fontWeightSemibold, flexShrink: 0 },
+  ellipsis: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
+});
+
+type DraftImage = { file: File; url: string; onShelf?: boolean; uploaded?: ImageAttachment };
+
+function sizeDraftPreview(frame: HTMLElement | null, scale: number, image?: HTMLImageElement) {
+  if (!frame) return;
+  const size = previewSize(image?.naturalWidth ?? 0, image?.naturalHeight ?? 0, scale);
+  for (const [name, value] of Object.entries(size)) frame.style.setProperty(name, value);
+}
+
+function readDraft(root: Node, images: ReadonlyMap<string, DraftImage>) {
+  let text = '';
+  const placements: Array<{ offset: number; image: DraftImage }> = [];
+  function append(node: Node) {
+    if (node.nodeType === Node.TEXT_NODE) { text += node.textContent ?? ''; return; }
+    if (node instanceof HTMLElement) {
+      const id = node.dataset.draftImage;
+      if (id) {
+        const image = images.get(id);
+        if (image) placements.push({ offset: text.length, image });
+        return;
+      }
+      if (node.tagName === 'BR') { if (node.nextSibling) text += '\n'; return; }
+      if ((node.tagName === 'DIV' || node.tagName === 'P') && node.previousSibling && node.previousSibling.nodeName !== 'BR') text += '\n';
+    }
+    node.childNodes.forEach(append);
+  }
+  root.childNodes.forEach(append);
+  return { text, placements };
+}
+
+interface ComposerProps {
+  conversationId: string;
+  isFriend: boolean;
+  canSend: boolean;
+  blockedReason: string;
+  accountId: string;
+  selfName: string;
+  peerName: string;
+  reply?: MessageReplyHeader;
+  onClearReply: () => void;
+  onSend: (command: SendMessageBody, content: MessageContent) => boolean;
+}
+
+export function ChatComposer({ conversationId, isFriend, canSend, blockedReason, accountId, selfName, peerName, reply, onClearReply, onSend }: ComposerProps) {
+  const styles = useStyles();
+  const toast = useAppToast();
+  const [hasDraft, setHasDraft] = useState(false);
+  const [draftImages, setDraftImages] = useState<Array<{ id: string; image: DraftImage }>>([]);
+  const [uploading, setUploading] = useState(false);
+  const [height, saveHeight] = useLayoutPreference('composerHeight');
+  const pane = useRef<HTMLDivElement>(null);
+  const editor = useRef<HTMLDivElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const imageFiles = useRef(new Map<string, DraftImage>());
+  const nextImage = useRef(0);
+  const savedRange = useRef<Range>();
+  const upload = useRef<AbortController>();
+  const split = usePaneResize(height, saveHeight, () => ({ value: pane.current?.getBoundingClientRect().height ?? height, unitsPerPixel: 1 }), next => {
+    const available = pane.current?.parentElement?.clientHeight ?? window.innerHeight;
+    return Math.max(minimumHeight, Math.min(next, available - minimumHistory, window.innerHeight * 0.65, composerHeightBounds.max));
+  }, 'y', 16);
+
+  function clearImages() {
+    for (const image of imageFiles.current.values()) URL.revokeObjectURL(image.url);
+    imageFiles.current.clear();
+  }
+
+  useEffect(() => {
+    function rememberSelection() {
+      const selection = window.getSelection();
+      if (selection?.rangeCount && editor.current?.contains(selection.getRangeAt(0).commonAncestorContainer)) {
+        savedRange.current = selection.getRangeAt(0).cloneRange();
+      }
+    }
+    document.addEventListener('selectionchange', rememberSelection);
+    return () => {
+      document.removeEventListener('selectionchange', rememberSelection);
+      upload.current?.abort();
+      clearImages();
+    };
+  }, []);
+  useEffect(() => { if (reply) editor.current?.focus(); }, [reply]);
+
+  function updateDraft(updateImages = false) {
+    const element = editor.current;
+    if (!element) return;
+    for (const [id, image] of imageFiles.current) {
+      if (image.onShelf || element.querySelector('[data-draft-image="' + id + '"]')) continue;
+      URL.revokeObjectURL(image.url);
+      imageFiles.current.delete(id);
+      updateImages = true;
+    }
+    const draft = readDraft(element, imageFiles.current);
+    setHasDraft(Boolean(draft.text.trim() || imageFiles.current.size));
+    if (updateImages) setDraftImages(Array.from(imageFiles.current, ([id, image]) => ({ id, image })));
+  }
+
+  function insertImages(files: readonly File[]) {
+    const element = editor.current;
+    if (!element || uploading || !isFriend || !files.length) return;
+    if (files.some(file => !['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size > MAX_IMAGE_UPLOAD_BYTES)) {
+      toast.notify('error', '无法选择图片', '请选择 10 MiB 以内的 JPEG、PNG 或 WebP 图片');
+      return;
+    }
+    const selection = window.getSelection();
+    const liveRange = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
+    let range = liveRange && element.contains(liveRange.commonAncestorContainer) ? liveRange.cloneRange() : savedRange.current;
+    element.focus();
+    if (!range || !element.contains(range.commonAncestorContainer)) {
+      range = document.createRange();
+      range.selectNodeContents(element);
+      range.collapse(false);
+    }
+    const mobile = window.matchMedia(mobileQuery).matches;
+    const replaced = mobile ? 0 : range.cloneContents().querySelectorAll('[data-draft-image]').length;
+    if (imageFiles.current.size - replaced + files.length > MAX_MESSAGE_IMAGES) {
+      toast.notify('error', '图片数量超限', '一条消息最多发送 ' + MAX_MESSAGE_IMAGES + ' 张图片');
+      return;
+    }
+    if (!mobile) range.deleteContents();
+    const fragment = document.createDocumentFragment();
+    for (const file of files) {
+      const id = String(++nextImage.current);
+      const url = URL.createObjectURL(file);
+      imageFiles.current.set(id, { file, url, onShelf: mobile });
+      if (mobile) continue;
+      const chip = document.createElement('span');
+      chip.dataset.draftImage = id;
+      chip.contentEditable = 'false';
+      const preview = document.createElement('img');
+      sizeDraftPreview(chip, desktopPreviewScale);
+      preview.addEventListener('load', () => sizeDraftPreview(chip, desktopPreviewScale, preview), { once: true });
+      preview.src = url;
+      preview.alt = file.name || '待发送图片';
+      chip.append(preview);
+      fragment.append(chip);
+    }
+    if (mobile) {
+      updateDraft(true);
+      return;
+    }
+    const caret = document.createTextNode('');
+    fragment.append(caret);
+    range.insertNode(fragment);
+    range.setStart(caret, 0);
+    range.collapse(true);
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    savedRange.current = range.cloneRange();
+    updateDraft(true);
+  }
+
+  function paste(event: ClipboardEvent<HTMLDivElement>) {
+    event.preventDefault();
+    const images = Array.from(event.clipboardData.files);
+    if (images.length) { insertImages(images); return; }
+    const text = event.clipboardData.getData('text/plain');
+    if (text) document.execCommand('insertText', false, text);
+    updateDraft();
+  }
+
+  function removePreviousImage(): boolean {
+    const element = editor.current;
+    const selection = window.getSelection();
+    if (!element || !selection?.rangeCount || !selection.isCollapsed || !element.contains(selection.anchorNode)) return false;
+    const before = selection.getRangeAt(0).cloneRange();
+    before.setStart(element, 0);
+    const prefix = readDraft(before.cloneContents(), imageFiles.current);
+    const previous = prefix.placements.at(-1);
+    if (!previous || previous.offset !== prefix.text.length) return false;
+    const chips = element.querySelectorAll<HTMLElement>('[data-draft-image]');
+    chips[prefix.placements.length - 1]?.remove();
+    updateDraft();
+    return true;
+  }
+
+  async function submit() {
+    const element = editor.current;
+    if (!element || !canSend || upload.current) return;
+    const { text: rawText, placements: inline } = readDraft(element, imageFiles.current);
+    const placements = [...inline, ...Array.from(imageFiles.current.values()).filter(image => image.onShelf)
+      .map(image => ({ image, offset: rawText.length }))];
+    const mobile = window.matchMedia(mobileQuery).matches;
+    const text = mobile || !inline.length || inline.at(-1)!.offset < rawText.length
+      ? normalizeMessageEnding(rawText) : rawText;
+    if (!text.trim() && !placements.length) return;
+    if (text.length > MAX_MESSAGE_TEXT) { toast.notify('error', '消息过长', '请缩短文字后再发送'); return; }
+    const controller = new AbortController();
+    upload.current = controller;
+    setUploading(true);
+    try {
+      const media: NonNullable<MessageContent['inline_media']> = [];
+      for (const { image, offset } of placements) {
+        if (!image.uploaded) {
+          try { image.uploaded = await prepareAndUploadImage(conversationId, image.file); }
+          catch (error) {
+            if (controller.signal.aborted) return;
+            if (error instanceof ApiError && error.status === 401) throw error;
+            image.uploaded = await api.uploadImage(conversationId, image.file, controller.signal);
+          }
+        }
+        if (controller.signal.aborted) return;
+        media.push({ offset: mobile ? text.length : Math.min(offset, text.length), attachment: image.uploaded });
+      }
+      const leadingImage = media.length === 1 && media[0]?.offset === 0 ? media[0].attachment : undefined;
+      const command: SendMessageBody = { text,
+        ...(leadingImage ? { media_id: leadingImage.id } : media.length ? {
+          inline_media: media.map(({ offset, attachment }) => ({ offset, media_id: attachment.id })),
+        } : {}), ...(reply ? { reply_to: { reply_to_msg_id: reply.reply_to_msg_id } } : {}) };
+      const content: MessageContent = { text,
+        ...(leadingImage ? { attachment: leadingImage } : media.length ? { inline_media: media } : {}),
+        ...(reply ? { reply_to: reply } : {}) };
+      if (onSend(command, content)) {
+        element.replaceChildren();
+        clearImages();
+        setDraftImages([]);
+        savedRange.current = undefined;
+        setHasDraft(false);
+        onClearReply();
+        if (!placements.length) element.focus();
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) toast.error('图片发送失败', error);
+    } finally {
+      if (upload.current === controller) upload.current = undefined;
+      if (!controller.signal.aborted) setUploading(false);
+    }
+  }
+
+  return <div ref={pane} className={styles.pane} style={{ '--chat-composer-height': split.value + 'px' } as CSSProperties} data-chat-composer>
+    <div className={styles.split} role="separator" aria-label="调整发送区域高度" aria-orientation="horizontal" tabIndex={0}
+      aria-valuemin={composerHeightBounds.min} aria-valuemax={composerHeightBounds.max} aria-valuenow={Math.round(split.value)} {...split.handle} />
+    {blockedReason ? <Text size={200} className={styles.accessory}>{blockedReason}</Text> : null}
+    {reply ? <div className={styles.accessory}>
+      <span className={styles.quoteName}>{reply.sender_account_id === accountId ? selfName : peerName}</span>
+      <span className={styles.ellipsis}>{reply.reply_media ? '[图片] ' : ''}{reply.quote_text}</span>
+      <Button appearance="subtle" size="small" icon={<DismissRegular />} aria-label="取消回复" disabled={uploading} onClick={onClearReply} />
+    </div> : null}
+    {draftImages.length ? <div className={styles.attachmentStrip} aria-label="待发送图片">
+      {draftImages.map(({ id, image }, index) => <div key={id} className={styles.attachmentTile} data-shelf-image={image.onShelf || undefined}
+        style={previewSize(0, 0, mobilePreviewScale) as CSSProperties}>
+        <img className={styles.attachmentImage} src={image.url} alt={image.file.name || '待发送图片'}
+          onLoad={event => sizeDraftPreview(event.currentTarget.parentElement, mobilePreviewScale, event.currentTarget)} />
+        <Button className={styles.removeImage} shape="circular" size="small" icon={<DismissRegular />}
+          aria-label={'移除第 ' + (index + 1) + ' 张图片'} disabled={uploading} onClick={() => {
+            editor.current?.querySelector('[data-draft-image="' + id + '"]')?.remove();
+            URL.revokeObjectURL(image.url);
+            imageFiles.current.delete(id);
+            updateDraft(true);
+          }} />
+      </div>)}
+    </div> : null}
+    <div className={styles.editing}>
+      <input hidden type="file" multiple accept="image/jpeg,image/png,image/webp" ref={fileInput}
+        onChange={event => { insertImages(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ''; }} />
+      <Button className={styles.tools} appearance="subtle" icon={<ImageRegular />} aria-label="选择图片" title="选择图片"
+        disabled={!isFriend || uploading} onPointerDown={event => event.preventDefault()} onClick={() => fileInput.current?.click()} />
+      <div ref={editor} className={styles.editor} contentEditable={isFriend && !uploading} role="textbox"
+        aria-multiline="true" aria-label="输入消息" aria-disabled={!isFriend || uploading}
+        onInput={() => updateDraft()} onPaste={paste} onDrop={event => event.preventDefault()} onKeyDown={event => {
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          if (event.key === 'Backspace' && !window.matchMedia(mobileQuery).matches && removePreviousImage()) { event.preventDefault(); return; }
+          if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void submit(); }
+        }} />
+      <Button className={styles.send} appearance="primary" disabled={!canSend || uploading || !hasDraft}
+        icon={uploading ? <Spinner size="tiny" /> : null} onClick={() => void submit()}>{uploading ? '发送中' : '发送'}</Button>
+    </div>
+  </div>;
+}

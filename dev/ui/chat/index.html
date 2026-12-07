@@ -30,12 +30,16 @@
   .stage { flex:1; min-height:0; display:flex; justify-content:center; padding:12px; overflow:auto; }
   .frame { width:var(--frame,960px); max-width:100%; height:min(760px, 100%); display:flex; flex-direction:column; border:1px solid var(--line); border-radius:12px; overflow:hidden; background:var(--surface); }
   .app { position:relative; flex:1; min-height:0; display:flex; height:100%; width:100%; overflow:hidden; }
-  .side { flex:none; width:240px; background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; }
+  .side { flex:none; width:260px; background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; }
   
   #pane { flex:1; min-width:0; min-height:0; display:flex; height:100%; overflow:hidden; position:relative; }
   
   /* 会话列表 */
-  .list { flex:none; width:240px; display:flex; flex-direction:column; min-height:0; border-right:1px solid var(--line); }
+  .list { flex:none; width:var(--list-width, 94px); position:relative; display:flex; flex-direction:column; min-height:0; border-right:1px solid var(--line); }
+  .frame[data-nav-folded] .side { width:62px; }
+  .nav-icon { font-size:1.2em; }
+  .frame[data-nav-folded] .nav-label { display:none; }
+  .list-split { position:absolute; inset-block:0; right:-4px; width:8px; cursor:ew-resize; touch-action:none; z-index:1; }
   .list-head { flex:none; display:flex; align-items:center; justify-content:space-between; padding:12px 14px; border-bottom:1px solid var(--line); }
   .list-body { flex:1; min-height:0; overflow-y:auto; }
   .item { display:flex; gap:10px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line2); }
@@ -46,8 +50,7 @@
   .chat-head { flex:none; display:flex; align-items:center; justify-content:space-between; padding:12px 14px; border-bottom:1px solid var(--line); }
   
   /* 拖拽条 */
-  .resizer { flex:none; height:4px; cursor:row-resize; background:transparent; z-index:10; margin-top:-2px; margin-bottom:-2px; }
-  .resizer:hover { background:var(--accent-soft); }
+  .resizer { flex:none; height:4px; cursor:ns-resize; touch-action:none; background:transparent; z-index:10; margin-top:-2px; margin-bottom:-2px; }
   
   /* 消息列表（绝对防撑爆） */
   .messages { flex:1; min-height:0; overflow-y:auto; padding:12px 16px; display:flex; flex-direction:column; scroll-behavior:smooth; }
@@ -72,7 +75,7 @@
 
   /* 图片与图文混排 */
   .image-frame { position:relative; width:min(var(--preview-width), 56cqw); max-width:100%; aspect-ratio:var(--preview-ratio); overflow:hidden; border-radius:6px; background:var(--panel2); }
-  .image-frame img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; opacity:0; }
+  .image-frame img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; object-position:center; opacity:0; }
   .image-frame img.is-ready { opacity:1; }
   .chat { container-type:inline-size; }
   .quoted-content[aria-disabled="true"] { cursor:default; }
@@ -119,6 +122,19 @@
   .input:focus { border-color:var(--accent); }
   
   .mobile-add-btn { display:none; border:none; background:var(--panel); width:32px; height:32px; border-radius:50%; color:var(--muted); font-size:20px; cursor:pointer; align-items:center; justify-content:center; flex:none; margin-bottom:2px; }
+  .frame:not(.compact) .composer { height:132px; min-height:104px; }
+  .frame:not(.compact) .composer-toolbar { padding-top:2px; }
+  .frame:not(.compact) .composer-row { flex:1; min-height:0; align-items:stretch; padding-top:2px; }
+  .frame:not(.compact) .input { min-width:0; max-height:none; border:0; padding:2px 0; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .frame:not(.compact) .composer-side { justify-content:flex-end; }
+  .input [data-draft-image] { display:inline-block; width:var(--draft-width); height:auto; aspect-ratio:var(--draft-ratio); vertical-align:baseline; object-fit:cover; object-position:center; background:var(--panel); border-radius:6px; margin-right:5px; }
+  .draft-shelf { display:none; }
+  .frame.compact .draft-shelf:not(:empty) { display:flex; gap:6px; overflow-x:auto; padding:4px 8px; }
+  .draft-shelf img { flex:none; width:var(--draft-width); height:auto; aspect-ratio:var(--draft-ratio); object-fit:cover; object-position:center; border-radius:6px; background:var(--panel); }
+  .frame.compact .input { min-height:36px; line-height:20px; padding:7px 8px; }
+  .frame.compact .mobile-add-btn { width:36px; height:36px; margin-bottom:0; }
+  .frame.compact .send { margin-bottom:0; }
+  .frame.compact .resizer { display:none; }
   .composer-side { flex:none; align-self:stretch; display:flex; flex-direction:column; align-items:stretch; gap:4px; }
   .expand-btn { display:none; align-items:center; justify-content:center; width:100%; height:24px; margin-bottom:auto; padding:0; border:none; border-radius:6px; background:transparent; color:var(--muted); cursor:pointer; }
   .expand-btn.show { display:flex; }
@@ -146,9 +162,18 @@
   .mobile-add-btn { transition:transform .18s ease, background .18s ease, color .18s ease; }
   .mobile-add-btn.open { transform:rotate(45deg); background:var(--accent-soft); color:var(--accent); }
 
+  /* 悬浮工具条：浮在输入区上沿之上，本身无底色，只有圆形按钮 */
+  .float-tools { display:none; position:absolute; right:16px; bottom:100%; margin-bottom:10px; gap:8px; align-items:center; }
+  .float-tools.show { display:flex; }
+  .round-btn { width:40px; height:40px; border-radius:50%; border:1px solid var(--line); background:var(--surface); color:var(--ink); display:none; align-items:center; justify-content:center; cursor:pointer; padding:0; box-shadow:0 1px 2px rgba(0,0,0,0.08); }
+  .round-btn.show { display:flex; }
+  .round-btn:hover { border-color:var(--accent); color:var(--accent); }
+  .round-btn svg { width:18px; height:18px; fill:currentColor; }
+
   /* 底部操作面板：是输入栏的一部分，撑高输入栏；不悬浮、不加遮罩、不压消息 */
   .bottom-panel { display:none; flex-direction:column; background:var(--panel2); }
   .bottom-panel.open { display:flex; }
+  .bottom-panel.message-pop { position:fixed; z-index:40; width:min(290px, 90vw); border:1px solid var(--line); border-radius:8px; box-shadow:0 4px 14px #0003; }
   .panel-view { display:none; }
   .panel-view.show { display:flex; }
   .panel-attach { gap:8px; padding:10px 12px; }
@@ -201,9 +226,9 @@
   <div class="frame" id="frame">
     <div class="app">
       <aside class="side">
-        <div class="brand" style="padding:12px 16px; font-weight:600;">CloseChat</div>
+        <div class="brand" style="padding:12px 8px; font-weight:600;"><span class="nav-label">CloseChat </span><button id="proto-fold" type="button" aria-label="展开侧栏">›</button></div>
         <nav class="nav" style="display:flex; flex-direction:column; padding:0 8px;">
-          <a href="#" style="padding:8px 12px; border-radius:8px; background:var(--surface); font-weight:600; text-decoration:none; color:inherit;">消息</a>
+          <a href="#" style="padding:8px 12px; border-radius:8px; background:var(--surface); font-weight:600; text-decoration:none; color:inherit;"><span class="nav-icon" aria-hidden="true">◫</span> <span class="nav-label">消息</span></a>
         </nav>
       </aside>
       <section id="pane"></section>
@@ -230,6 +255,7 @@
   <symbol id="icon-fullscreen" viewBox="0 0 24 24"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></symbol>
   <symbol id="icon-copy" viewBox="0 0 24 24"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></symbol>
   <symbol id="icon-undo" viewBox="0 0 24 24"><path d="M12.5 8c-2.65 0-5.05.99-6.9 2.6L2 7v9h9l-3.62-3.62c1.39-1.16 3.16-1.88 5.12-1.88 3.54 0 6.55 2.31 7.6 5.5l2.37-.78C21.08 11.03 17.15 8 12.5 8z"/></symbol>
+  <symbol id="icon-down" viewBox="0 0 24 24"><path d="M12 16l-6-6h4V4h4v6h4l-6 6zm-7 4h14v2H5v-2z"/></symbol>
   <symbol id="icon-collapse" viewBox="0 0 24 24"><path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/></symbol>
 </svg>
 
@@ -261,9 +287,13 @@
     return { imgUrl: canvas.toDataURL(), width, height };
   }
 
+  function previewGeometry(width, height) {
+    const ratio = Math.max(2 / 7, Math.min(7 / 2, width / height));
+    return { ratio, frameWidth: Math.min(320, 390 * ratio, Math.sqrt(58000 * ratio)) };
+  }
+
   function imageFrame(msg) {
-    const ratio = Math.max(.65, Math.min(2.2, msg.width / msg.height));
-    const frameWidth = Math.min(280, 216 * ratio);
+    const { ratio, frameWidth } = previewGeometry(msg.width, msg.height);
     return '<div class="image-frame" style="--preview-width:' + frameWidth + 'px;--preview-ratio:' + ratio
       + '"><img data-source="' + msg.imgUrl + '" alt="示例图片"></div>';
   }
@@ -289,20 +319,27 @@
     { id: 'm9', sender: 'peer', name: 'Lin', type: 'mixed', ...fixtureImage(350, 250, 150), text: '我回复这张图片', time: '09:50', quote: { id: 'm5', name: 'Lin', text: '密钥握手' } }
   ];
 
+  function escapeText(value) {
+    return String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
+  }
+
   function messageRow(msg) {
     const own = msg.sender === 'own';
     
     // 重构引用块：极简内嵌，去边框
     let quoteHtml = '';
     if (msg.quote) {
-      quoteHtml = `<div class="quoted-content" data-target="${msg.quote.id}" onclick="scrollToMessage('${msg.quote.id}')" title="点击定位原消息">
+      quoteHtml = `<div class="quoted-content" data-target="${msg.quote.id}" onclick="jumpToQuote('${msg.quote.id}')" title="点击定位原消息">
         <span class="quoted-name">${msg.quote.name}:</span>
-        <span class="quoted-text">${msg.quote.text}</span>
+        <span class="quoted-text">${escapeText(msg.quote.text)}</span>
       </div>`;
     }
 
     let contentHtml = '';
-    if (msg.type === 'image') {
+    if (msg.parts) {
+      contentHtml = '<div class="bubble own mixed">' + quoteHtml + msg.parts.map(part =>
+        part.imgUrl ? imageFrame(part) : '<div class="text-content">' + escapeText(part.text) + '</div>').join('') + '</div>';
+    } else if (msg.type === 'image') {
       contentHtml = `<div class="bubble ${own ? 'own' : ''}" style="padding:6px;">
         ${quoteHtml}
         ${imageFrame(msg)}
@@ -316,14 +353,14 @@
     } else {
       contentHtml = `<div class="bubble ${own ? 'own' : ''}">
         ${quoteHtml}
-        <span>${msg.text}</span>
+        <span>${escapeText(msg.text)}</span>
       </div>`;
     }
 
     // 悬浮操作区
     const actionsHtml = `
       <div class="msg-actions">
-        <button title="回复" onclick="startReply('${msg.id}', '${msg.name}', '${(msg.text || (msg.type==='image'?'[图片]':'')).replace(/'/g, "\\'")}')">
+        <button title="回复" onclick="replyToMock('${msg.id}')">
           <svg><use href="#icon-reply"/></svg>
         </button>
         <div style="position:relative;">
@@ -362,7 +399,7 @@
     const messagesHtml = '<div class="divider">今天</div>' + list.map(messageRow).join('');
 
     return `<div class="list">
-      <div class="list-head"><strong>消息</strong></div>
+      <div class="list-head"><strong>消息</strong></div><div class="list-split" aria-label="调整会话列表宽度"></div>
       <div class="list-body">
         <div class="item" style="background:var(--panel);">
           <span class="avatar">LI</span>
@@ -382,6 +419,10 @@
       <div class="messages" id="message-container">${messagesHtml}</div>
       
       <div class="composer">
+        <div class="float-tools" id="float-tools" role="toolbar" aria-label="消息列表工具">
+          <button class="round-btn" id="float-return" type="button" title="返回引用消息" aria-label="返回引用消息" onclick="returnToQuote()"><svg><use href="#icon-reply"/></svg></button>
+          <button class="round-btn" id="float-bottom" type="button" title="回到最新消息" aria-label="回到最新消息" onclick="scrollToBottom()"><svg><use href="#icon-down"/></svg></button>
+        </div>
         <div class="composer-toolbar">
           <button title="文件" type="button" onclick="pickAttach('file')"><svg><use href="#icon-file"/></svg></button>
           <div class="toolbar-sep"></div>
@@ -409,9 +450,10 @@
           </div>
         </div>
 
+        <div class="draft-shelf" id="draft-shelf" aria-label="待发送图片"></div>
         <div class="composer-row">
           <button class="mobile-add-btn" id="btn-add" type="button" aria-label="更多" aria-expanded="false" onclick="toggleAttach(event)">+</button>
-          <textarea class="input" id="msg-input" placeholder="输入消息..." rows="1"></textarea>
+          <div class="input" id="msg-input" role="textbox" aria-label="输入消息" contenteditable="true"></div>
           <div class="composer-side">
             <button class="expand-btn" id="btn-expand" type="button" title="全屏编辑" aria-label="全屏编辑" onclick="toggleEdit()"><svg><use href="#icon-fullscreen"/></svg></button>
             <button class="send" id="btn-send" type="button">发送</button>
@@ -419,6 +461,11 @@
         </div>
       </div>
     </div>`;
+  }
+
+  function replyToMock(id) {
+    const msg = msgStore.get(id);
+    if (msg) startReply(id, msg.name, previewText(msg));
   }
 
   function startReply(id, author, text) {
@@ -441,6 +488,41 @@
       el.classList.add('highlight');
       setTimeout(() => el.classList.remove('highlight'), 1500);
     }
+  }
+
+  // 定位后记住来源，右下角出现“返回引用消息”；离开底部时出现“回到最新消息”。
+  let returnTarget = null;
+
+  function syncFloatTools() {
+    const container = document.getElementById('message-container');
+    const tools = document.getElementById('float-tools');
+    const back = document.getElementById('float-return');
+    const bottom = document.getElementById('float-bottom');
+    if (!tools || !back || !bottom) return;
+    const away = Boolean(container) && container.scrollHeight - container.scrollTop - container.clientHeight > 8;
+    back.classList.toggle('show', Boolean(returnTarget));
+    bottom.classList.toggle('show', away);
+    tools.classList.toggle('show', Boolean(returnTarget) || away);
+  }
+
+  function jumpToQuote(id) {
+    returnTarget = id;
+    scrollToMessage(id);
+    syncFloatTools();
+  }
+
+  function returnToQuote() {
+    if (!returnTarget) return;
+    const target = returnTarget;
+    returnTarget = null;
+    scrollToMessage(target);
+    syncFloatTools();
+  }
+
+  function scrollToBottom() {
+    const container = document.getElementById('message-container');
+    if (container) container.scrollTop = container.scrollHeight;
+    syncFloatTools();
   }
 
   function toggleMenu(e, id) {
@@ -491,6 +573,13 @@
     document.getElementById('panel-quote-text').textContent = previewText(msg);
     document.getElementById('panel-recall').classList.toggle('hide', msg.sender !== 'own');
     openPanel('msg');
+    const panel = document.getElementById('bottom-panel');
+    const bubble = e?.target.closest('.bubble');
+    if (!bubble) return;
+    const rect = bubble.getBoundingClientRect();
+    panel.classList.add('message-pop');
+    panel.style.left = Math.max(6, Math.min(rect.left, innerWidth - panel.offsetWidth - 6)) + 'px';
+    panel.style.top = Math.max(6, Math.min(rect.bottom + 4, innerHeight - panel.offsetHeight - 6)) + 'px';
   }
 
   function openPanel(view) {
@@ -506,13 +595,13 @@
       btn.setAttribute('aria-expanded', String(attach));
     }
     const container = document.getElementById('message-container');
-    if (container) container.scrollTop = container.scrollHeight;
+    if (view === 'attach' && container) container.scrollTop = container.scrollHeight;
   }
 
   function closePanel() {
     const panel = document.getElementById('bottom-panel');
     if (!panel || !panel.classList.contains('open')) return;
-    panel.classList.remove('open');
+    panel.classList.remove('open', 'message-pop');
     document.getElementById('panel-attach').classList.remove('show');
     document.getElementById('panel-msg').classList.remove('show');
     activeMsgId = null;
@@ -567,7 +656,7 @@
 
   function pickAttach(kind) {
     closePanel();
-    if (kind === 'image') { sendMockImage(); return; }
+    if (kind === 'image') { insertDraftImage(); return; }
     toast('原型：文件选择器还没接');
   }
 
@@ -588,7 +677,7 @@
     const input = document.getElementById('msg-input');
     if (!input) return;
     input.style.height = 'auto';
-    input.style.height = input.scrollHeight + 'px';
+    if (frame.classList.contains('compact')) input.style.height = input.scrollHeight + 'px';
     updateExpandBtn();
   }
 
@@ -597,7 +686,7 @@
     const editor = document.getElementById('editor');
     const body = document.getElementById('editor-input');
     if (!input || !editor || !body) return;
-    body.value = input.value;
+    body.value = input.innerText;
     const reply = document.getElementById('editor-reply');
     if (replyTarget) {
       document.getElementById('editor-reply-name').textContent = replyTarget.author + '：';
@@ -619,7 +708,7 @@
     const input = document.getElementById('msg-input');
     const editor = document.getElementById('editor');
     if (!body || !input || !editor) return;
-    input.value = body.value;
+    if (input.innerText !== body.value) input.textContent = body.value;
     editor.classList.remove('show');
     input.focus();
     autoGrow();
@@ -636,7 +725,7 @@
     const input = document.getElementById('msg-input');
     if (!body || !input) return;
     if (!body.value.trim()) return;
-    input.value = body.value;
+    if (input.innerText !== body.value) input.textContent = body.value;
     body.value = '';
     document.getElementById('editor').classList.remove('show');
     handleSend();
@@ -644,21 +733,6 @@
 
   function nowTime() {
     return new Date().toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit'});
-  }
-
-  function sendMockImage() {
-    const container = document.getElementById('message-container');
-    if (!container) return;
-    const msg = {
-      id: 'new-' + Date.now(), sender: 'own', name: 'ME', type: 'image',
-      ...fixtureImage(360, 240, 203),
-      time: nowTime(), status: 'sent'
-    };
-    msgStore.set(msg.id, msg);
-    container.insertAdjacentHTML('beforeend', messageRow(msg));
-    container.scrollTop = container.scrollHeight;
-    revealMockPreviews(container);
-    toast('原型：已插入示例图片');
   }
 
   function toast(text) {
@@ -682,6 +756,7 @@
   function setupInteractions() {
     const container = document.getElementById('message-container');
     if (!container) return;
+    container.addEventListener('scroll', syncFloatTools);
     container.addEventListener('click', (e) => {
       if (!frame.classList.contains('compact')) return;
       if (e.target.closest('.quoted-content')) return;
@@ -705,11 +780,50 @@
     if (editorOpen()) exitEdit();
   });
 
+  function insertDraftImage() {
+    const input = document.getElementById('msg-input');
+    const selection = window.getSelection();
+    const range = selection.rangeCount ? selection.getRangeAt(0) : document.createRange();
+    if (!input.contains(range.commonAncestorContainer)) {
+      range.selectNodeContents(input);
+      range.collapse(false);
+    }
+    const img = document.createElement('img');
+    const sample = fixtureImage(360, 240, 203);
+    img.src = sample.imgUrl;
+    img.width = sample.width;
+    img.height = sample.height;
+    const { ratio, frameWidth } = previewGeometry(sample.width, sample.height);
+    img.style.setProperty('--draft-ratio', String(ratio));
+    img.style.setProperty('--draft-width', frameWidth * (frame.classList.contains('compact') ? 0.22 : 0.28) + 'px');
+    img.alt = '图片预览';
+    img.dataset.draftImage = '';
+    img.contentEditable = 'false';
+    if (frame.classList.contains('compact')) {
+      document.getElementById('draft-shelf').append(img);
+      img.addEventListener('click', () => img.remove());
+      return;
+    }
+    range.deleteContents();
+    range.insertNode(img);
+    range.setStartAfter(img);
+    range.collapse(true);
+    input.focus();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    autoGrow();
+  }
+
   function setupInput() {
     const input = document.getElementById('msg-input');
     if (!input) return;
 
     input.addEventListener('input', autoGrow);
+    input.addEventListener('paste', event => {
+      if (!Array.from(event.clipboardData.files).some(file => file.type.startsWith('image/'))) return;
+      event.preventDefault();
+      insertDraftImage();
+    });
     updateExpandBtn();
 
     input.addEventListener('keydown', function(e) {
@@ -724,13 +838,25 @@
 
   function handleSend() {
     const input = document.getElementById('msg-input');
-    const text = input.value.trim();
-    if (!text) return;
+    const text = input.innerText.trim();
+    const parts = [];
+    function collect(node) {
+      if (node.nodeType === Node.TEXT_NODE && node.textContent) parts.push({ text: node.textContent });
+      else if (node instanceof HTMLImageElement && node.hasAttribute('data-draft-image')) {
+        parts.push({ imgUrl: node.src, width: Number(node.getAttribute('width')), height: Number(node.getAttribute('height')) });
+      } else if (node.nodeName === 'BR') parts.push({ text: '\n' });
+      else node.childNodes.forEach(collect);
+    }
+    input.childNodes.forEach(collect);
+    const shelf = document.getElementById('draft-shelf');
+    shelf.childNodes.forEach(collect);
+    const hasImages = parts.some(part => part.imgUrl);
+    if (!text && !hasImages) return;
     
     const container = document.getElementById('message-container');
     const msgId = 'new-' + Date.now();
     const newMsg = {
-      id: msgId, sender: 'own', name: 'ME', text: text,
+      id: msgId, sender: 'own', name: 'ME', text, ...(hasImages ? { type: 'mixed', parts } : {}),
       time: new Date().toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit'}),
       status: 'sent',
       quote: replyTarget ? { id: replyTarget.id, name: replyTarget.author, text: replyTarget.text } : null
@@ -738,46 +864,53 @@
     
     msgStore.set(msgId, newMsg);
     container.insertAdjacentHTML('beforeend', messageRow(newMsg));
+    revealMockPreviews(container);
     container.scrollTop = container.scrollHeight;
     
-    input.value = '';
+    input.replaceChildren();
+    shelf.replaceChildren();
     input.style.height = 'auto';
     autoGrow();
     closePanel();
     cancelReply();
   }
 
-  function setupResizer() {
-    const resizer = document.getElementById('chat-resizer');
-    const container = document.getElementById('message-container');
-    if (!resizer) return;
+  frame.dataset.navFolded = '';
+  document.getElementById('proto-fold').addEventListener('click', event => {
+    const collapsed = frame.toggleAttribute('data-nav-folded');
+    event.currentTarget.textContent = collapsed ? '›' : '‹';
+    event.currentTarget.setAttribute('aria-label', collapsed ? '展开侧栏' : '折叠侧栏');
+  });
 
-    let startY, startHeight;
-    
-    resizer.addEventListener('mousedown', (e) => {
-      startY = e.clientY;
-      startHeight = container.offsetHeight;
-      document.body.style.cursor = 'row-resize';
-      document.body.style.userSelect = 'none';
-      
-      const onMouseMove = (e) => {
-        const dy = e.clientY - startY;
-        const newHeight = startHeight - dy;
-        if (newHeight > 100) {
-          container.style.flex = `0 0 ${newHeight}px`;
-        }
-      };
-      
-      const onMouseUp = () => {
-        document.body.style.cursor = '';
-        document.body.style.userSelect = '';
-        document.removeEventListener('mousemove', onMouseMove);
-        document.removeEventListener('mouseup', onMouseUp);
-      };
-      
-      document.addEventListener('mousemove', onMouseMove);
-      document.addEventListener('mouseup', onMouseUp);
+  function setupResizer() {
+    const listSplit = pane.querySelector('.list-split');
+    let listOrigin;
+    listSplit?.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      listOrigin = { x: event.clientX, width: listSplit.parentElement.offsetWidth };
+      listSplit.setPointerCapture(event.pointerId);
     });
+    listSplit?.addEventListener('pointermove', event => {
+      if (listOrigin) frame.style.setProperty('--list-width', Math.max(60, Math.min(pane.clientWidth - 260,
+        listOrigin.width + event.clientX - listOrigin.x)) + 'px');
+    });
+    listSplit?.addEventListener('lostpointercapture', () => { listOrigin = null; });
+    const resizer = document.getElementById('chat-resizer');
+    if (!resizer) return;
+    const composer = document.querySelector('.composer');
+    let origin;
+    resizer.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      origin = { y: event.clientY, height: composer.offsetHeight };
+      resizer.setPointerCapture(event.pointerId);
+    });
+    resizer.addEventListener('pointermove', event => {
+      if (!origin) return;
+      composer.style.height = Math.max(104, Math.min(composer.parentElement.clientHeight * .65, origin.height + origin.y - event.clientY)) + 'px';
+    });
+    resizer.addEventListener('lostpointercapture', () => { origin = null; });
   }
 
   function render() {
@@ -787,11 +920,12 @@
     const draft = editorWasOpen ? editorBody.value : null;
 
     pane.innerHTML = chatView();
+    returnTarget = null;
     frame.style.setProperty('--frame', state.width + 'px');
     document.documentElement.dataset.theme = state.theme;
 
     if (draft !== null) {
-      document.getElementById('msg-input').value = draft;
+      document.getElementById('msg-input').textContent = draft;
       editorEl.classList.remove('show');
       editorBody.value = draft;
     }
@@ -807,6 +941,7 @@
       container.scrollTop = container.scrollHeight;
       revealMockPreviews(container);
     }
+    syncFloatTools();
   }
 
   document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => {

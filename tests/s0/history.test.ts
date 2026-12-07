@@ -6,6 +6,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readHistoryWindow, resolveHistoryQuery, type HistoryQuery } from '../../packages/shared/src/chat-store.ts';
 import { MemoryStore } from '../../packages/ws-server/src/memory-store.ts';
+import { MySqlChatStore } from '../../packages/api-server/src/mysql-store.ts';
+import { decodePlaintext, openMessage } from '../../packages/shared/src/crypto.ts';
+type Pool = ConstructorParameters<typeof MySqlChatStore>[0];
 import { mergeTimeline, resolveImagePreview, type TimelineMessage } from '../../packages/frontend/src/pages/chat-timeline.ts';
 
 test('an initial page reads backwards from the newest message', () => {
@@ -80,7 +83,48 @@ test('recall redaction wins over a stale history response and preserves dependen
   assert.equal(rows[1]?.reply_to?.quote_text, 'selected quote');
   assert.equal(rows[1]?.reply_recalled, true);
   assert.equal(mergeTimeline(rows, [target], recalled)[0]?.is_recalled, true);
+});
+
+test('chat image geometry fits the visual area and clamps only extreme aspect ratios', () => {
   assert.deepEqual(resolveImagePreview(1, 1), resolveImagePreview(8192, 8192));
-  assert.ok(resolveImagePreview(1, 4096).width >= 130);
-  assert.ok(resolveImagePreview(4096, 1).ratio <= 2.2);
+  assert.ok(resolveImagePreview(1, 1).width > 216);
+  for (const [width, height, ratio] of [[2, 7, 2 / 7], [7, 2, 7 / 2], [3, 8, 3 / 8], [8, 3, 8 / 3], [1, 4096, 2 / 7], [4096, 1, 7 / 2]]) {
+    const frame = resolveImagePreview(width!, height!);
+    assert.equal(frame.ratio, ratio);
+    assert.ok(frame.width <= 320 && frame.width / frame.ratio <= 390.001);
+  }
+});
+
+test('overlapping history pages read each device key once and seal each row for its recipient', async () => {
+  const keyMaterial = Buffer.alloc(32, 18).toString('base64url');
+  const deviceKeys = new Map([['a', Buffer.alloc(256, 37)], ['b', Buffer.alloc(256, 38)]]);
+  const sealed = new Map<string, Buffer>();
+  let reads = 0;
+  let active = 0;
+  const keys = { async execute(sql: string, [id, , body]: [string, Buffer?, Buffer?]) {
+    if (sql.startsWith('INSERT')) { sealed.set(id, body!); return [[]]; }
+    reads++;
+    assert.ok(++active <= 2, 'overlapping pages exceeded the bounded key pool');
+    await Promise.resolve();
+    active--;
+    const key = sealed.get(id);
+    return [key ? [{ sealed_key: key }] : []];
+  } } as unknown as Pool;
+  const business = { execute: async () => [[{ present: 1 }]] } as unknown as Pool;
+  const store = new MySqlChatStore(business, keys, keyMaterial, keyMaterial);
+  for (const [deviceId, authKey] of deviceKeys) await store.saveDeviceKey({ accountId: deviceId, deviceId, authKey });
+  const rows = Array.from({ length: 50 }, (_, index) => ({
+    conversation_id: 'conv', server_msg_id: String(index), seq: index + 1, sender_account_id: 'a',
+    sender_device_id: 'a', chat_type: 'cloud' as const, body: '正文 ' + index, created_at: index,
+  }));
+  const [first, second] = await Promise.all([store.sealHistoryForDevice(rows, 'a'), store.sealHistoryForDevice(rows, 'b')]);
+  assert.equal(reads, 2);
+  assert.deepEqual(await store.sealHistoryForDevice([], 'a'), []);
+  assert.equal(reads, 2);
+  for (const [page, deviceId] of [[first, 'a'], [second, 'b']] as const) {
+    assert.deepEqual(page.map(row => row.seq), rows.map(row => row.seq));
+    assert.deepEqual(page.map(row => JSON.parse(decodePlaintext(openMessage(deviceKeys.get(deviceId)!,
+      Buffer.from(row.ciphertext, 'base64'), 'server-to-client')).payload.toString()).text), rows.map(row => row.body));
+  }
+  await assert.rejects(store.sealHistoryForDevice(rows, 'missing'), /device_unknown/);
 });

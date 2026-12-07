@@ -75,6 +75,11 @@ export function initials(name: string): string {
   return clean.slice(0, 2).toUpperCase();
 }
 
+export function normalizeMessageEnding(text: string, copying = false): string {
+  return text.replace(/(?:\r\n|\r|\n)+$/u, ending =>
+    copying || /^(?:\r\n|\r|\n)$/u.test(ending) ? '' : ending);
+}
+
 export function truncate(value: string, limit: number): string {
   return value.length > limit ? value.slice(0, limit) + '…' : value;
 }
