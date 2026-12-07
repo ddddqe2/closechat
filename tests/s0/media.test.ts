@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { deliverOnPublicBase, LocalMediaStore, MediaStorage, S3MediaStore, type MediaStore } from '../../packages/api-server/src/media/storage.ts';
 
-import { uploadImageVariants } from '../../packages/frontend/src/image-upload.ts';
+import { encodePlaintext, sealMessage } from '../../packages/shared/src/crypto.ts';
+import { encryptImageVariant, uploadImageVariants } from '../../packages/frontend/src/image-upload.ts';
 import { api, ApiError } from '../../packages/frontend/src/api.ts';
 
 const key = 'media/2026-12/42/019adbbe-5100-7000-8000-000000000042/original.enc';
@@ -48,6 +49,17 @@ test('presigned PUT signs the source endpoint and delivers the custom domain', a
   assert.equal(new URL(await pathStore.presignPut(key, 128)).pathname.startsWith('/eee111111/media/'), true);
 });
 
+test('download signing preserves private object scope and a 60-second lifetime', async () => {
+  const store = new S3MediaStore({ ...s3, bucket: 'fixture-bucket', baseUrl: 'https://backup.example.com', accessUrl: 'https://edge.example.com' });
+  const signed = new URL(await store.presignGet(key));
+  assert.equal(signed.origin, 'https://edge.example.com');
+  assert.equal(signed.pathname, '/' + key);
+  assert.equal(signed.searchParams.get('X-Amz-Expires'), '60');
+  assert.equal(signed.searchParams.get('response-cache-control'), 'private, no-store');
+  assert.equal(signed.searchParams.get('response-content-type'), 'application/octet-stream');
+  assert.match(signed.searchParams.get('X-Amz-Signature') ?? '', /^[a-f0-9]{64}$/);
+});
+
 test('multipart uploads run in parallel and retry only the failed slice', async t => {
   const calls: Array<[string, string]> = [];
   let inFlight = 0;
@@ -70,6 +82,40 @@ test('multipart uploads run in parallel and retry only the failed slice', async 
   assert.deepEqual(calls.filter(([url]) => url.endsWith('/part-1')), [[origin + '/part-1', 'abc']]);
   assert.deepEqual(calls.filter(([url]) => url.endsWith('/part-2')), [[origin + '/part-2', 'de'], [origin + '/part-2', 'de']]);
   assert.deepEqual(calls.filter(([url]) => url.endsWith('/preview')), [[origin + '/preview', 'p']]);
+});
+
+test('device-sealed ticket decrypts S3 and relay ciphertext, rejecting tampered bytes', async t => {
+  const device = Buffer.alloc(256, 7);
+  const fileKey = Buffer.alloc(32, 8).toString('base64');
+  const plain = new TextEncoder().encode('fixture image');
+  const { envelope, sha256 } = await encryptImageVariant(fileKey, key, plain.buffer);
+  const direct = 'https://s3.invalid/object';
+  const id = 'fixture-id';
+  const ticket = { media_id: id, variant: 'original', key: fileKey, object_key: key, size: envelope.size, sha256, direct_url: direct };
+  const ciphertext = sealMessage(device, encodePlaintext({ salt: 0n, sessionId: 0n, msgId: 0n, seqNo: 0, timestamp: 0 }, Buffer.from(JSON.stringify(ticket))), 'server-to-client').toString('base64');
+  let relay = 0;
+  let blocked = false;
+  let corrupt = false;
+  const response = (body: Blob) => new Response(body, { headers: { 'content-type': 'application/octet-stream' } });
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/ticket')) return Response.json({ data: { ciphertext } });
+    if (url === direct) {
+      assert.equal(init?.credentials, 'omit');
+      assert.equal(new Headers(init?.headers).has('authorization'), false);
+      if (blocked) throw new TypeError('fixture CORS failure');
+      return response(envelope);
+    }
+    relay++;
+    return response(corrupt ? new Blob([new Uint8Array(envelope.size)]) : envelope);
+  });
+  const load = () => api.image(id, 'original', device, new AbortController().signal);
+  assert.equal(await (await load()).text(), 'fixture image');
+  assert.equal(relay, 0);
+  blocked = true;
+  assert.equal(await (await load()).text(), 'fixture image');
+  assert.equal(relay, 1);
+  corrupt = true;
+  await assert.rejects(load, /invalid_image_envelope/);
 });
 
 function remote(id: string) {

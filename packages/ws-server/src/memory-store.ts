@@ -3,7 +3,8 @@
  * for exercising the gateway without a database. Restarting it loses state by design.
  */
 import { matchesRequestedImages, messageContent, requestedImages, type AppendInput, type AppendResult, type DeviceKeyStore, type HistoryQuery, type MessageStore, type RecallInput, type StoredMessage, type SystemMessageInput } from '@closechat/shared/chat-store';
-import { messageSummary, placedImages, type ConversationState, type ImageAttachment, type MessageContent } from '@closechat/shared/protocol';
+import { messageSummary, placedImages, type ImageAttachment, type MessageContent } from '@closechat/shared/protocol';
+import type { StoredConversationState } from '@closechat/shared/chat-store';
 
 interface Conversation {
   id: string;
@@ -163,7 +164,7 @@ export class MemoryStore implements MessageStore {
     return filtered.slice(0, query.limit).map(row => this.project(row));
   }
 
-  async conversationFor(accountId: string, conversationId: string): Promise<ConversationState | null> {
+  async conversationFor(accountId: string, conversationId: string): Promise<StoredConversationState | null> {
     const conversation = this.conversations.get(conversationId);
     if (!conversation || !conversation.participants.includes(accountId)) return null;
     const peer = conversation.participants.find((id) => id !== accountId) ?? accountId;
@@ -181,8 +182,8 @@ export class MemoryStore implements MessageStore {
     };
   }
 
-  async listConversations(accountId: string): Promise<ConversationState[]> {
-    const result: ConversationState[] = [];
+  async listConversations(accountId: string): Promise<StoredConversationState[]> {
+    const result: StoredConversationState[] = [];
     for (const conversation of this.conversations.values()) {
       if (!conversation.participants.includes(accountId)) continue;
       const state = await this.conversationFor(accountId, conversation.id);
@@ -191,7 +192,7 @@ export class MemoryStore implements MessageStore {
     return result.sort((a, b) => b.last_message_at - a.last_message_at);
   }
 
-  async markRead(accountId: string, conversationId: string, seq: number): Promise<ConversationState> {
+  async markRead(accountId: string, conversationId: string, seq: number): Promise<StoredConversationState> {
     const conversation = this.conversations.get(conversationId);
     if (!conversation || !conversation.participants.includes(accountId)) throw new Error('conversation_missing');
     const bounded = Math.min(seq, conversation.seq);

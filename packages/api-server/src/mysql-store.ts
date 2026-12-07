@@ -6,7 +6,8 @@
  */
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import type { Pool, PoolConnection } from 'mysql2/promise';
-import { messageSummary, placedImages, type ConversationState, type ImageAttachment, type MessageContent } from '@closechat/shared/protocol';
+import { messageSummary, placedImages, type ImageAttachment, type MessageContent } from '@closechat/shared/protocol';
+import type { StoredConversationState } from '@closechat/shared/chat-store';
 import { matchesRequestedImages, messageContent, requestedImages, type AppendInput, type AppendResult, type DeviceKeyStore, type HistoryQuery, type MessageStore, type RecallInput, type StoredMessage, type SystemMessageInput } from '@closechat/shared/chat-store';
 import type { SessionPorts } from './session.ts';
 import { decodePlaintext, encodePlaintext, openMessage, sealMessage } from '@closechat/shared/crypto';
@@ -344,7 +345,7 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
     return (rows as Record<string, any>[]).map((row) => this.mapStored(row));
   }
 
-  async conversationFor(accountId: string, conversationId: string): Promise<ConversationState | null> {
+  async conversationFor(accountId: string, conversationId: string): Promise<StoredConversationState | null> {
     const visible = this.extensionReady ? ' AND (msg.audience_account_id IS NULL OR msg.audience_account_id = me.account_id)' : '';
     const last = (expression: string) => '(SELECT ' + expression + ' FROM messages msg WHERE msg.conversation_id = c.conversation_id' + visible + ' ORDER BY msg.seq DESC LIMIT 1)';
     const currentSeq = this.extensionReady ? 'COALESCE(' + last('msg.seq') + ', 0)' : 'c.seq';
@@ -369,7 +370,7 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
     );
     const row = (rows as Record<string, any>[])[0];
     if (!row?.peer_id) return null;
-    let preview = null as ConversationState['last_message'];
+    let preview = null as StoredConversationState['last_message'];
     if (row.last_body) {
       try {
         const text = row.last_recalled ? messageSummary({ text: '', is_recalled: true })
@@ -391,14 +392,14 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
     };
   }
 
-  async listConversations(accountId: string): Promise<ConversationState[]> {
+  async listConversations(accountId: string): Promise<StoredConversationState[]> {
     const [rows] = await this.business.execute(
       `SELECT BIN_TO_UUID(m.conversation_id) AS conversation_id FROM conversation_members m
         JOIN conversations c ON c.conversation_id = m.conversation_id
        WHERE m.account_id = UUID_TO_BIN(?) ORDER BY c.created_at DESC LIMIT ` + MAX_LISTED_CONVERSATIONS,
       [accountId],
     );
-    const out: ConversationState[] = [];
+    const out: StoredConversationState[] = [];
     for (const row of rows as Array<{ conversation_id: string }>) {
       const state = await this.conversationFor(accountId, row.conversation_id);
       if (state) out.push(state);
@@ -406,7 +407,7 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
     return out.sort((a, b) => b.last_message_at - a.last_message_at);
   }
 
-  async markRead(accountId: string, conversationId: string, seq: number): Promise<ConversationState> {
+  async markRead(accountId: string, conversationId: string, seq: number): Promise<StoredConversationState> {
     await this.business.execute(
       'INSERT INTO conversation_reads (account_id, conversation_id, last_seq) SELECT UUID_TO_BIN(?), UUID_TO_BIN(?), ? FROM DUAL WHERE EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id = UUID_TO_BIN(?) AND account_id = UUID_TO_BIN(?)) ON DUPLICATE KEY UPDATE last_seq = GREATEST(last_seq, VALUES(last_seq))',
       [accountId, conversationId, seq, conversationId, accountId],

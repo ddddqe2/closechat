@@ -1,14 +1,18 @@
 /*
- * Projects the shared browser connection into this tab's conversation and friend stores.
+ * Projects the shared browser connection into this tab's stores. Every frame that carries
+ * conversation metadata or a friend avatar is sealed to this device, so it is opened here
+ * before it reaches any component. Nothing plaintext is handed to the page without this step.
  */
-import { createContext, useContext, useEffect, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, type ReactNode } from 'react';
 import type { ServerFrame } from '@closechat/shared/protocol';
 import { socketStore } from './socket.ts';
+import { sessionStore } from './stores.ts';
 import { sharedChat } from './session-channel.ts';
 import {
   applyPresence, conversationsStore, friendsStore, removeFriend, setConversations, upsertConversation, upsertFriend,
 } from './stores.ts';
-import { api, type Friend, type FriendRequest } from './api.ts';
+import { api } from './api.ts';
+import { openConversations, openConversation, openFriend, openFriendRequest } from './secure-projection.ts';
 
 const SocketContext = createContext<typeof sharedChat | null>(null);
 
@@ -18,30 +22,30 @@ export function useSocket(): typeof sharedChat {
   return socket;
 }
 
-function toFriend(entry: { account_id: string; username: string; nickname: string; avatar: string | null; presence?: Friend['presence'] }): Friend {
-  return { account_id: entry.account_id, username: entry.username, nickname: entry.nickname, avatar: entry.avatar, presence: entry.presence ?? 'unknown' };
-}
-
-function toRequest(entry: FriendRequest): FriendRequest {
-  return { account_id: entry.account_id, username: entry.username, nickname: entry.nickname, avatar: entry.avatar, requested_at: entry.requested_at };
-}
-
 export function SocketProvider({ children }: { children: ReactNode }) {
+  const queue = useRef(Promise.resolve());
   useEffect(() => {
-    const unsubscribe = sharedChat.subscribe((frame: ServerFrame) => {
+    async function deliver(frame: ServerFrame): Promise<void> {
+      const authKey = sessionStore.get().device?.authKey;
+      if (!authKey) return;
       if (frame.type === 'sync.response') {
-        setConversations(frame.conversations);
-        friendsStore.set({ phase: 'ready', friends: frame.friends.map(toFriend), requests: frame.requests.map(toRequest), error: '' });
+        const [conversations, friends, requests] = await Promise.all([
+          openConversations(authKey, frame.conversations),
+          Promise.all(frame.friends.map(friend => openFriend(authKey, friend))),
+          Promise.all(frame.requests.map(request => openFriendRequest(authKey, request))),
+        ]);
+        setConversations(conversations);
+        friendsStore.set({ phase: 'ready', friends, requests, error: '' });
         for (const [accountId, presence] of Object.entries(frame.presence)) applyPresence(accountId, presence);
         return;
       }
-      if (frame.type === 'conversation.update') { upsertConversation(frame.conversation); return; }
+      if (frame.type === 'conversation.update') { upsertConversation(await openConversation(authKey, frame.conversation)); return; }
       if (frame.type === 'presence.update') { applyPresence(frame.account_id, frame.status); return; }
-      if (frame.type === 'friend.accepted') { upsertFriend(toFriend(frame.friend)); removeRequest(frame.friend.account_id); return; }
+      if (frame.type === 'friend.accepted') { upsertFriend(await openFriend(authKey, frame.friend)); removeRequest(frame.friend.account_id); return; }
       if (frame.type === 'friend.request') {
         const state = friendsStore.get();
         if (!state.requests.some(entry => entry.account_id === frame.request.account_id)) {
-          friendsStore.set({ ...state, requests: [toRequest(frame.request), ...state.requests] });
+          friendsStore.set({ ...state, requests: [await openFriendRequest(authKey, frame.request), ...state.requests] });
         }
         return;
       }
@@ -54,8 +58,15 @@ export function SocketProvider({ children }: { children: ReactNode }) {
       }
       if (frame.type === 'error' && frame.code === 'not_friends') {
         // The server is the authority; reflect the change instead of retrying silently.
-        void api.conversations().then(result => setConversations(result.conversations)).catch(() => undefined);
+        void api.conversations().then(async result => {
+          const key = sessionStore.get().device?.authKey;
+          if (key) setConversations(await openConversations(key, result.conversations));
+        }).catch(() => undefined);
       }
+    }
+    const unsubscribe = sharedChat.subscribe((frame: ServerFrame) => {
+      // Frames carry distinct projections; open them in arrival order so updates never reorder.
+      queue.current = queue.current.then(() => deliver(frame)).catch(() => undefined);
     });
     const reconnect = () => { if (socketStore.get().state !== 'ready') sharedChat.reconnectNow(); };
     window.addEventListener('online', reconnect);

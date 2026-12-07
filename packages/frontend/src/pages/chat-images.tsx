@@ -4,6 +4,7 @@ import { Button, DialogSurface, Spinner, makeStyles, tokens } from '@fluentui/re
 import { AddRegular, DismissRegular, SubtractRegular } from '@fluentui/react-icons';
 import type { ImageAttachment } from '@closechat/shared/protocol';
 import { api } from '../api.ts';
+import { sessionStore, useStore } from '../stores.ts';
 import { AppDialog } from '../surface-motion.tsx';
 import { ErrorState } from '../ui.tsx';
 import { resolveImagePreview } from './chat-timeline.ts';
@@ -33,6 +34,7 @@ export function previewSize(width: number, height: number, scale = 1) {
 }
 
 function useImageUrl(id: string, variant: 'preview' | 'original') {
+  const authKey = useStore(sessionStore).device?.authKey;
   const [url, setUrl] = useState('');
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -41,13 +43,14 @@ function useImageUrl(id: string, variant: 'preview' | 'original') {
     let objectUrl = '';
     setUrl('');
     setFailed(false);
-    void api.image(id, variant, controller.signal).then(image => {
+    if (!authKey) return;
+    void api.image(id, variant, authKey, controller.signal).then(image => {
       if (controller.signal.aborted) return;
       objectUrl = URL.createObjectURL(image);
       setUrl(objectUrl);
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => { controller.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [attempt, id, variant]);
+  }, [attempt, authKey, id, variant]);
   return { url, failed, retry: () => setAttempt(value => value + 1) };
 }
 

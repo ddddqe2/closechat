@@ -1,0 +1,58 @@
+/* Opens server-to-device projections. Plain profile models stay inside browser memory only. */
+import { base64ToBytes, openMessage } from '@closechat/shared/client-crypto';
+import type { DeviceCiphertext, FriendRequestState, FriendState } from '@closechat/shared/protocol';
+import type { Conversation, Friend, FriendRequest, ProfileView, UserProfile, WireConversation, WireFriend, WireFriendRequest, WireProfile, WireProfileView } from './api.ts';
+import { sessionStore } from './stores.ts';
+
+/** The device key every projection in this tab is sealed with; absent before handshake. */
+export function currentDeviceKey(): Uint8Array | undefined {
+  return sessionStore.get().device?.authKey;
+}
+
+export async function openDeviceValue<T>(authKey: Uint8Array, sealed: DeviceCiphertext): Promise<T> {
+  const plaintext = await openMessage(authKey, base64ToBytes(sealed.ciphertext), 'server-to-client');
+  return JSON.parse(new TextDecoder().decode(plaintext)) as T;
+}
+
+export async function openAvatar(authKey: Uint8Array, avatar: DeviceCiphertext | null): Promise<string | null> {
+  return avatar ? (await openDeviceValue<{ avatar: string | null }>(authKey, avatar)).avatar : null;
+}
+
+export async function openConversation(authKey: Uint8Array, wire: WireConversation): Promise<Conversation> {
+  const [avatar, preview] = await Promise.all([
+    openAvatar(authKey, wire.peer_avatar),
+    wire.last_message ? openDeviceValue<{ text: string }>(authKey, { ciphertext: wire.last_message.ciphertext }) : null,
+  ]);
+  return { ...wire, peer_avatar: avatar,
+    last_message: wire.last_message && preview ? { ...wire.last_message, text: preview.text } : null };
+}
+
+export async function openConversations(authKey: Uint8Array, wire: readonly WireConversation[]): Promise<Conversation[]> {
+  return Promise.all(wire.map(conversation => openConversation(authKey, conversation)));
+}
+
+export async function openFriend(authKey: Uint8Array, wire: WireFriend | FriendState): Promise<Friend> {
+  return { account_id: wire.account_id, username: wire.username, nickname: wire.nickname,
+    avatar: await openAvatar(authKey, wire.avatar), presence: wire.presence };
+}
+
+export async function openFriends(authKey: Uint8Array, wire: readonly WireFriend[]): Promise<Friend[]> {
+  return Promise.all(wire.map(friend => openFriend(authKey, friend)));
+}
+
+export async function openFriendRequest(authKey: Uint8Array, wire: WireFriendRequest | FriendRequestState): Promise<FriendRequest> {
+  return { account_id: wire.account_id, username: wire.username, nickname: wire.nickname,
+    avatar: await openAvatar(authKey, wire.avatar), requested_at: wire.requested_at };
+}
+
+export async function openRequests(authKey: Uint8Array, wire: readonly WireFriendRequest[]): Promise<FriendRequest[]> {
+  return Promise.all(wire.map(request => openFriendRequest(authKey, request)));
+}
+
+export async function openProfile(authKey: Uint8Array, wire: WireProfile): Promise<UserProfile> {
+  return { ...wire, avatar: await openAvatar(authKey, wire.avatar) } as UserProfile;
+}
+
+export async function openProfileView(authKey: Uint8Array, wire: WireProfileView): Promise<ProfileView> {
+  return { ...wire, avatar: await openAvatar(authKey, wire.avatar) } as ProfileView;
+}

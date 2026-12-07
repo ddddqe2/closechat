@@ -4,6 +4,7 @@ import type { SendMessageBody, ServerFrame } from '@closechat/shared/protocol';
 import { ApiError, api, currentAccessToken, setAccessToken, type SessionIdentity, type UserProfile } from './api.ts';
 import { evaluateFingerprint } from './platform-crypto.ts';
 import { ChatSocket, type SocketStatus } from './socket.ts';
+import { openProfile } from './secure-projection.ts';
 
 export interface BrowserSession { identity: SessionIdentity; device: DeviceSession; profile: UserProfile; fingerprint: string }
 export type OwnerRequest = { id: string } & (
@@ -112,7 +113,8 @@ export function createSessionOwner() {
       throw new Error('服务器公钥指纹已变化。确认服务端密钥后，请在设置中清除旧指纹');
     }
     const device = await performHandshake(material.public_key, material.fingerprint, api.handshakeTransport);
-    const profile = await api.profile();
+    const wire = await api.profile();
+    const profile = await openProfile(device.authKey, wire);
     if (disposed) { device.authKey.fill(0); return; }
     session = { identity, device, profile, fingerprint: material.fingerprint.toLowerCase() };
     const connection = new ChatSocket({ token: currentAccessToken, deviceId: identity.device_id, keys: device,

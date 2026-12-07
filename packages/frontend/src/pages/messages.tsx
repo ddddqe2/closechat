@@ -14,6 +14,7 @@ import { navigate } from '../router.tsx';
 import { formatListTime } from '../format.ts';
 import { AvatarView, EmptyState, ErrorState, LoadingState, PageHeader, usePaneResize } from '../ui.tsx';
 import { ChatPane } from './chat-pane.tsx';
+import { currentDeviceKey, openConversations } from '../secure-projection.ts';
 import { listWidthBounds, useLayoutPreference } from '../ui-preferences/layout.ts';
 
 const chatMinPx = 260;
@@ -87,8 +88,9 @@ export function MessagesPage({ conversationId }: { conversationId?: string }) {
     conversationsStore.set({ ...current, phase: 'loading', error: '' });
     try {
       const result = await api.conversations();
-      if (conversationsStore.get().phase === 'loading') {
-        conversationsStore.set({ phase: 'ready', conversations: result.conversations, error: '' });
+      const key = currentDeviceKey();
+      if (conversationsStore.get().phase === 'loading' && key) {
+        conversationsStore.set({ phase: 'ready', conversations: await openConversations(key, result.conversations), error: '' });
       }
     } catch (error) {
       const latest = conversationsStore.get();

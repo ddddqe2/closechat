@@ -7,8 +7,8 @@ import type { Context } from 'koa';
 import type { Pool, ResultSetHeader } from 'mysql2/promise';
 import sharp from 'sharp';
 import { EP } from '@closechat/shared/endpoints';
-import { MAX_IMAGE_UPLOAD_BYTES, type ImageAttachment } from '@closechat/shared/protocol';
-import type { MessageStore } from '@closechat/shared/chat-store';
+import { MAX_IMAGE_UPLOAD_BYTES, type ImageAttachment, type ImageDownloadTicket } from '@closechat/shared/protocol';
+import type { DeviceKeyStore, MessageStore } from '@closechat/shared/chat-store';
 import type { AdmissionLimiter } from '../rate-limit.ts';
 import type { AccessClaims } from '../session.ts';
 import { log } from '../log.ts';
@@ -127,21 +127,23 @@ async function readUpload(ctx: Context): Promise<Buffer> {
 
 export class ChatImages {
   private readonly pool: Pool;
-  private readonly chat: Pick<MessageStore, 'participants' | 'isFriend'>;
+  private readonly chat: Pick<MessageStore, 'participants' | 'isFriend'> & Pick<DeviceKeyStore, 'sealForDevice'>;
   private readonly storage: MediaStorage;
-  private readonly admission: Pick<AdmissionLimiter, 'mediaUpload'>;
+  private readonly admission: Pick<AdmissionLimiter, 'mediaUpload' | 'mediaDownload'>;
   private readonly key: Buffer;
+  private readonly downloadMode: 'direct' | 'relay';
   private activeUploads = 0;
   private activeReads = 0;
   private cleanupTimer?: NodeJS.Timeout;
   private cleanupTask?: Promise<void>;
 
-  constructor(pool: Pool, chat: Pick<MessageStore, 'participants' | 'isFriend'>, storage: MediaStorage,
-    admission: Pick<AdmissionLimiter, 'mediaUpload'>, messageKey: string) {
+  constructor(pool: Pool, chat: Pick<MessageStore, 'participants' | 'isFriend'> & Pick<DeviceKeyStore, 'sealForDevice'>, storage: MediaStorage,
+    admission: Pick<AdmissionLimiter, 'mediaUpload' | 'mediaDownload'>, messageKey: string, downloadMode: 'direct' | 'relay' = 'direct') {
     this.pool = pool;
     this.chat = chat;
     this.storage = storage;
     this.admission = admission;
+    this.downloadMode = downloadMode;
     this.key = Buffer.from(hkdfSync('sha256', Buffer.from(messageKey, 'base64url'), '', 'closechat/media/v1', 32));
   }
 
@@ -209,12 +211,25 @@ export class ChatImages {
         ctx.body = { code: 0, message: 'ok', data: attachment };
         return true;
       }
-      if (ctx.method === 'GET' && uploadPattern.test(first) && (second === 'preview' || second === 'original')) {
+      if (ctx.method === 'GET' && uploadPattern.test(first) && (second === 'preview' || second === 'original')
+          && (parts.length === 2 || (parts.length === 3 && third === 'ticket'))) {
+        const media = await this.authorizeDownload(claims.sub, first);
+        if (third === 'ticket') {
+          await this.admitDownload(ctx, claims.sub, false);
+          ctx.body = { code: 0, message: 'ok', data: { ciphertext: await this.downloadTicket(claims, first, second, media) } };
+          return true;
+        }
+        await this.admitDownload(ctx, claims.sub, true);
         if (this.activeReads >= 24) throw new UploadError(503, 'media_read_busy');
         this.activeReads++;
-        try { ctx.body = await this.read(claims.sub, first, second); }
-        finally { this.activeReads--; }
-        ctx.type = 'image/webp';
+        try {
+          const info = media.descriptor.variants[second];
+          const ciphertext = await this.storage.get(media.backend_id, keyFor(media.key_prefix, second), info.size, info.sha256);
+          if (!ciphertext) throw new UploadError(404, 'not_found');
+          await this.authorizeDownload(claims.sub, first);
+          ctx.body = ciphertext;
+        } finally { this.activeReads--; }
+        ctx.type = 'application/octet-stream';
         ctx.set('x-content-type-options', 'nosniff');
         return true;
       }
@@ -225,6 +240,9 @@ export class ChatImages {
         throw error;
       }
       if (first === 'uploads') log('media', '上传请求被拒绝', { request: String(ctx.state.requestId), stage: third ?? 'relay', code: error.message });
+      if (error.message === 'media_rekey_required') {
+        log('media', '旧图片尚未轮换', { request: String(ctx.state.requestId), media: first, variant: second, stage: third ?? 'relay' });
+      }
       ctx.status = error.status;
       ctx.body = { code: error.message, message: error.message, data: null, request_id: ctx.state.requestId };
       return true;
@@ -369,13 +387,16 @@ export class ChatImages {
         id, kind: 'image', width: normalized.original.info.width, height: normalized.original.info.height,
         bytes: normalized.original.data.length, mime: 'image/webp',
       };
+      const fileKey = randomBytes(32);
+      const sealedKey = sealVariant(this.key, 'media-key/' + id, fileKey).toString('base64');
       const blobs = variants.map(variant => {
         const key = keyFor(keyPrefix, variant);
         const source = variant === 'original' ? normalized.original.data : normalized.preview;
-        return { key, bytes: sealVariant(this.key, key, source) };
+        return { key, bytes: sealVariant(fileKey, key, source) };
       });
       const info = ({ bytes }: typeof blobs[number]) => ({ size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') });
-      const descriptor: Descriptor = { attachment, variants: { original: info(blobs[0]!), preview: info(blobs[1]!) } };
+      fileKey.fill(0);
+      const descriptor: Descriptor = { attachment, key: sealedKey, ready: true, variants: { original: info(blobs[0]!), preview: info(blobs[1]!) } };
       const backendId = await this.storage.put(blobs);
       try {
         await this.pool.execute<ResultSetHeader>(
@@ -394,23 +415,88 @@ export class ChatImages {
     }
   }
 
-  private async read(accountId: string, mediaId: string, variant: Variant): Promise<Buffer> {
+  private async admitDownload(ctx: Context, accountId: string, relay: boolean): Promise<void> {
+    const allowance = await this.admission.mediaDownload(ctx.req.socket.remoteAddress ?? '127.0.0.1', accountId, relay);
+    if (allowance.allowed) return;
+    ctx.set('retry-after', String(allowance.retryAfterSeconds));
+    throw new UploadError(429, 'rate_limited');
+  }
+
+  private async authorizeDownload(accountId: string, mediaId: string): Promise<Location> {
     const [rows] = await this.pool.execute(
       'SELECT o.backend_id, o.key_prefix, o.descriptor FROM media_objects o ' +
       'JOIN messages m ON m.conversation_id = o.conversation_id AND m.seq = o.message_seq ' +
       'JOIN conversation_members member ON member.conversation_id = o.conversation_id ' +
-      'WHERE o.media_id = UUID_TO_BIN(?) AND member.account_id = UUID_TO_BIN(?) AND m.recalled_at IS NULL',
+      'JOIN users viewer ON viewer.account_id = member.account_id ' +
+      "WHERE o.media_id = UUID_TO_BIN(?) AND member.account_id = UUID_TO_BIN(?) AND viewer.status = 'active' AND m.recalled_at IS NULL AND (m.audience_account_id IS NULL OR m.audience_account_id = viewer.account_id)",
       [mediaId, accountId],
     );
     const row = (rows as Location[])[0];
     if (!row) throw new UploadError(404, 'not_found');
+    row.descriptor = typeof row.descriptor === 'string' ? JSON.parse(row.descriptor) as Descriptor : row.descriptor;
+    if (!row.descriptor.key) throw new UploadError(409, 'media_rekey_required');
+    return row;
+  }
+
+  private async downloadTicket(claims: AccessClaims, mediaId: string, variant: Variant, row: Location): Promise<string> {
+    const objectKey = keyFor(row.key_prefix, variant);
+    const info = row.descriptor.variants[variant];
+    const directUrl = this.downloadMode === 'direct'
+      ? await this.storage.signDownload(row.backend_id, objectKey).catch(() => null) : null;
+    const key = openVariant(this.key, 'media-key/' + mediaId, Buffer.from(row.descriptor.key!, 'base64'));
+    try {
+      const ticket: ImageDownloadTicket = { media_id: mediaId, variant, key: key.toString('base64'),
+        object_key: objectKey, size: info.size, sha256: info.sha256, direct_url: directUrl };
+      const sealed = await this.chat.sealForDevice(claims.deviceId, Buffer.from(JSON.stringify(ticket)));
+      await this.authorizeDownload(claims.sub, mediaId);
+      return sealed;
+    } finally { key.fill(0); }
+  }
+
+  async rekeyLegacy(mediaId: string): Promise<boolean> {
+    if (!uploadPattern.test(mediaId)) throw new Error('invalid_media_id');
+    const [rows] = await this.pool.execute(
+      'SELECT backend_id, key_prefix, descriptor FROM media_objects WHERE media_id = UUID_TO_BIN(?) AND message_seq IS NOT NULL', [mediaId]);
+    const row = (rows as Location[])[0];
+    if (!row) throw new Error('media_not_found');
     const descriptor: Descriptor = typeof row.descriptor === 'string' ? JSON.parse(row.descriptor) : row.descriptor;
-    const key = keyFor(row.key_prefix, variant);
-    const info = descriptor.variants[variant];
-    const ciphertext = await this.storage.get(row.backend_id, key, info.size, info.sha256);
-    if (!ciphertext) throw new UploadError(404, 'not_found');
-    const keyMaterial = descriptor.key
-      ? openVariant(this.key, 'media-key/' + mediaId, Buffer.from(descriptor.key, 'base64')) : this.key;
-    return openVariant(keyMaterial, key, ciphertext);
+    if (descriptor.key) return false;
+    const now = Date.now();
+    const generation = imageId(now);
+    const prefix = ['media', new Date(now).toISOString().slice(0, 7), generation.slice(-2), generation].join('/');
+    const key = randomBytes(32);
+    try {
+      const blobs = [];
+      for (const variant of variants) {
+        const oldKey = keyFor(row.key_prefix, variant);
+        const info = descriptor.variants[variant];
+        const ciphertext = await this.storage.get(row.backend_id, oldKey, info.size, info.sha256);
+        if (!ciphertext) throw new Error('media_not_found');
+        const plaintext = openVariant(this.key, oldKey, ciphertext);
+        const objectKey = keyFor(prefix, variant);
+        try {
+          const bytes = sealVariant(key, objectKey, plaintext);
+          blobs.push({ key: objectKey, bytes });
+          descriptor.variants[variant] = { size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+        } finally { plaintext.fill(0); }
+      }
+      descriptor.key = sealVariant(this.key, 'media-key/' + mediaId, key).toString('base64');
+      descriptor.ready = true;
+      const backend = await this.storage.put(blobs);
+      try {
+        for (const [index, variant] of variants.entries()) {
+          const info = descriptor.variants[variant];
+          if (!await this.storage.get(backend, blobs[index]!.key, info.size, info.sha256)) throw new Error('media_rekey_verification_failed');
+        }
+      } catch (error) {
+        await this.storage.discard(backend, blobs.map(blob => blob.key)).catch(() => log('media', '轮换暂存对象清理失败'));
+        throw error;
+      }
+      const [updated] = await this.pool.execute<ResultSetHeader>(
+        'UPDATE media_objects SET backend_id = ?, key_prefix = ?, descriptor = ? WHERE media_id = UUID_TO_BIN(?) AND key_prefix = ?',
+        [backend, prefix, JSON.stringify(descriptor), mediaId, row.key_prefix]);
+      if (!updated.affectedRows) await this.storage.discard(backend, blobs.map(blob => blob.key));
+      return Boolean(updated.affectedRows);
+    } finally { key.fill(0); }
   }
 }

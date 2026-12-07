@@ -10,6 +10,7 @@ import { createMediaStorage } from './media/storage.ts';
 import { mysqlPool, resolveDatabaseTargets } from './database.ts';
 import { loadEnvironment } from './config.ts';
 import { API_BASE_PATH, EP } from '@closechat/shared/endpoints';
+import { projectAvatar as projectAvatarWire, projectConversation } from '@closechat/shared/projection';
 import { databaseSchema } from './schema.ts';
 import { readMySqlSchema } from './schema-cli.ts';
 import { isDeferredMessageColumn, isPendingChatMessageExtension, planSchema } from './schema-reconcile.ts';
@@ -54,7 +55,9 @@ async function main(): Promise<void> {
   const presence = new RedisPresence(redis, readRequiredEnv('CLOSECHAT_REDIS_PREFIX'));
   const verifyCredentials = await createCredentialVerifier(business);
   const handshake = new DeviceHandshake(loadServerKeys(readFileSync(signingKeyFile(process.env.CLOSECHAT_RSA_KEY_FILE), 'utf8')), store);
-  const media = new ChatImages(business, store, createMediaStorage(process.env), limiter, readRequiredEnv('CLOSECHAT_MESSAGE_KEY'));
+  const downloadMode = process.env.CLOSECHAT_MEDIA_DOWNLOAD_MODE?.trim() || 'direct';
+  if (downloadMode !== 'direct' && downloadMode !== 'relay') throw new Error('CLOSECHAT_MEDIA_DOWNLOAD_MODE must be direct or relay');
+  const media = new ChatImages(business, store, createMediaStorage(process.env), limiter, readRequiredEnv('CLOSECHAT_MESSAGE_KEY'), downloadMode);
   const gateway = new ChatGateway({
     store, keys: store, presence,
     auth: {
@@ -67,13 +70,21 @@ async function main(): Promise<void> {
       },
     },
   });
+  const sealBytes = (deviceId: string, plaintext: Uint8Array) => store.sealForDevice(deviceId, Buffer.from(plaintext));
   const social: SocialDeps = {
       pool: business,
       store,
       lookupLimit: (address, username) => limiter.lookup(address, username),
       renameLimit: (accountId, consume) => limiter.usernameChange(accountId, consume),
       presence: accountIds => presence.statusOfMany(accountIds),
-      events: { toAccount: (accountId, frame) => gateway.emit(accountId, frame), publishMessage: message => gateway.publishCommitted(message).catch(() => { log('ws', '系统消息已入队，等待设备同步'); }) },
+      events: {
+        toAccount: (accountId, frame) => gateway.emit(accountId, frame),
+        toAccountDevices: (accountId, project) => gateway.emitForDevices(accountId, project),
+        publishMessage: message => gateway.publishCommitted(message).catch(() => { log('ws', '系统消息已入队，等待设备同步'); }),
+      },
+      sealForDevice: (deviceId, plaintext) => store.sealForDevice(deviceId, plaintext),
+      projectConversation: (state, deviceId) => projectConversation(state, 'unknown', deviceId, sealBytes),
+      projectAvatar: (avatar, deviceId) => projectAvatarWire(sealBytes, avatar, deviceId),
       history: (messages, deviceId) => store.sealHistoryForDevice(messages, deviceId),
     };
   let mediaReady = false;
@@ -90,7 +101,7 @@ async function main(): Promise<void> {
       ctx.body = { code: 'message_upgrade_pending', message: 'Media schema upgrade pending', data: null, request_id: ctx.state.requestId };
       return Promise.resolve(true);
     },
-    profileRead: (ctx, viewerId, username) => handleProfileRead(ctx, social, viewerId, username),
+    profileRead: (ctx, viewer, username) => handleProfileRead(ctx, social, viewer, username),
     authenticate: async (ctx) => {
       const header = ctx.get('authorization') ?? '';
       const claims = sessions.verifyAccess(header.startsWith('Bearer ') ? header.slice(7) : '');

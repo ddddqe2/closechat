@@ -14,6 +14,20 @@ test('example satisfies the development configuration contract', () => {
   assert.deepEqual(validateEnvironment(fixture()), []);
 });
 
+test('media download mode must be present and use one of the documented values', () => {
+  const env = fixture();
+  assert.equal(env.CLOSECHAT_MEDIA_DOWNLOAD_MODE, 'direct');
+  const fault = (message: string) => message.includes('CLOSECHAT_MEDIA_DOWNLOAD_MODE');
+  for (const value of ['', 'relay ', 'Relay', 'proxy']) {
+    env.CLOSECHAT_MEDIA_DOWNLOAD_MODE = value;
+    assert.equal(validateEnvironment(env).filter(fault).length, 1, 'rejects ' + JSON.stringify(value));
+  }
+  env.CLOSECHAT_MEDIA_DOWNLOAD_MODE = 'relay';
+  assert.deepEqual(validateEnvironment(env), []);
+  delete (env as Record<string, string>).CLOSECHAT_MEDIA_DOWNLOAD_MODE;
+  assert.equal(validateEnvironment(env).filter(fault).length, 1, 'a missing key is a defect, not a default');
+});
+
 test('rejects listener collisions, overlapping paths and shared origins', () => {
   const env = fixture();
   env.CLOSECHAT_DEV_ADMIN_PORT = env.CLOSECHAT_DEV_HTTP_PORT;

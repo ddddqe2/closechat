@@ -11,6 +11,7 @@ import { navigate, useDocumentTitle } from '../router.tsx';
 import { AuthLayout } from '../ui.tsx';
 import { AvatarField, BioField, NicknameField, PrivacyFields, draftFrom, type ProfileDraft } from '../profile-fields.tsx';
 import { sessionStore } from '../stores.ts';
+import { currentDeviceKey, openProfile } from '../secure-projection.ts';
 
 const useStyles = makeStyles({
   steps: { display: 'flex', alignItems: 'center', gap: '6px' },
@@ -51,10 +52,11 @@ export function OnboardingPage() {
     setBusy(true);
     try {
       if (save) {
-        const updated = await api.updateProfile({
+        const wire = await api.updateProfile({
           nickname: draft.nickname, bio: draft.bio, avatar: draft.avatar, privacy: draft.privacy,
         });
-        saveProfile(updated);
+        const key = currentDeviceKey();
+        saveProfile(key ? await openProfile(key, wire) : { ...wire, avatar: null });
       }
       markOnboardingDone(profile.account_id);
       navigate('/messages', { replace: true });

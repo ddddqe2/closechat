@@ -10,7 +10,8 @@ import {
   Field, Input, MenuItem, MenuList, MenuPopover, MenuTrigger, Spinner, Text, makeStyles, mergeClasses, tokens,
 } from '@fluentui/react-components';
 import { ProfileDialog } from './profile.tsx';
-import { api, describeError, type Friend } from '../api.ts';
+import { api, describeError, type Friend, type ProfileView } from '../api.ts';
+import { currentDeviceKey, openAvatar, openConversation, openFriend, openFriendRequest, openFriends, openRequests } from '../secure-projection.ts';
 import { useAppToast } from '../feedback.tsx';
 import { friendsStore, upsertConversation, useStore } from '../stores.ts';
 import { navigate } from '../router.tsx';
@@ -59,7 +60,9 @@ export function FriendsPage() {
     friendsStore.set({ ...friendsStore.get(), phase: 'loading', error: '' });
     try {
       const [friends, requests] = await Promise.all([api.friends(), api.requests()]);
-      friendsStore.set({ phase: 'ready', friends: friends.friends, requests: requests.requests, error: '' });
+      const key = currentDeviceKey();
+      if (!key) throw new Error('设备密钥尚未建立');
+      friendsStore.set({ phase: 'ready', friends: await openFriends(key, friends.friends), requests: await openRequests(key, requests.requests), error: '' });
     } catch (error) {
       friendsStore.set({ ...friendsStore.get(), phase: 'error', error: describeError(error) });
     }
@@ -75,8 +78,10 @@ export function FriendsPage() {
     setLookupProblem('');
     try {
       const result = await api.lookup(username);
+      const key = currentDeviceKey();
       if (!result.result) setLookupProblem('没有找到可添加的账号');
-      else setLookup(result.result);
+      else if (!key) setLookupProblem('设备密钥尚未建立');
+      else setLookup({ ...result.result, avatar: await openAvatar(key, result.result.avatar) } as ProfileView & { relationship: 'available' | 'friend' | 'pending' });
     } catch (error) { setLookupProblem(describeError(error)); }
     finally { setLookupBusy(false); }
   };
@@ -113,7 +118,8 @@ export function FriendsPage() {
   const startChat = async (username: string) => {
     try {
       const opened = await api.openConversation(username);
-      if (opened.conversation) upsertConversation(opened.conversation);
+      const key = currentDeviceKey();
+      if (opened.conversation && key) upsertConversation(await openConversation(key, opened.conversation));
       navigate('/messages/' + opened.conversation_id + '?from=friends');
     } catch (error) { toast.error('无法打开会话', error); }
   };

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { createPool } from 'mysql2/promise';
@@ -17,7 +17,9 @@ import { ChatSessions } from '../src/session.ts';
 import { MySqlChatStore } from '../src/mysql-store.ts';
 import { openConversation } from '../src/social.ts';
 import { readHistoryWindow, resolveHistoryQuery } from '@closechat/shared/chat-store';
-import type { ImageAttachment } from '@closechat/shared/protocol';
+import { openMessage } from '@closechat/shared/crypto';
+import { decodePlaintext } from '@closechat/shared/crypto';
+import type { ImageAttachment, ImageDownloadTicket } from '@closechat/shared/protocol';
 import sharp from 'sharp';
 import { verifyChatBrowser } from './chat.browser-fixture.ts';
 import type { ImageUploadTicket } from '../../frontend/src/api.ts';
@@ -136,8 +138,10 @@ test('schema source is replayable and supports registration transactions', { ski
         const session = await sessions.start(store, accountId, deviceId);
         credentials.set(accountId, { deviceId, token: session.accessToken });
       }
+      const downloadKey = randomBytes(256);
+      await store.saveDeviceKey({ accountId: peer, deviceId: credentials.get(peer)!.deviceId, authKey: downloadKey });
       const localStore = new LocalMediaStore(join(cwd, 'media-root'));
-      const makeImages = (router: MediaStorage) => new ChatImages(business, store, router, limiter, key);
+      const makeImages = (router: MediaStorage, mode?: 'direct' | 'relay') => new ChatImages(business, store, router, limiter, key, mode);
       let active = makeImages(new MediaStorage(localStore));
       const mediaServer = createChatApi({ pool: business, registrationLimiter: limiter,
         authenticate: async ctx => {
@@ -154,6 +158,24 @@ test('schema source is replayable and supports registration transactions', { ski
         headers: { ...(accountId ? { authorization: 'Bearer ' + credentials.get(accountId)!.token } : {}), ...(body ? { 'content-type': 'application/octet-stream' } : {}) },
         signal: AbortSignal.timeout(10_000), ...(body ? { method: 'POST', body: new Uint8Array(body) } : {}),
       });
+      async function downloadTicket(id: string, variant: 'preview' | 'original'): Promise<ImageDownloadTicket> {
+        const response = await request(EP.media.download(id, variant), peer);
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get('cache-control'), 'no-store');
+        const { data } = await response.json() as { data: { ciphertext: string } };
+        return JSON.parse(decodePlaintext(openMessage(downloadKey, Buffer.from(data.ciphertext, 'base64'), 'server-to-client')).payload.toString()) as ImageDownloadTicket;
+      }
+      async function decodeImage(response: Response, ticket: ImageDownloadTicket): Promise<Buffer> {
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get('content-type'), 'application/octet-stream');
+        const bytes = Buffer.from(await response.arrayBuffer());
+        assert.equal(bytes.length, ticket.size);
+        assert.equal(createHash('sha256').update(bytes).digest('hex'), ticket.sha256);
+        const decipher = createDecipheriv('aes-256-gcm', Buffer.from(ticket.key, 'base64'), bytes.subarray(1, 13));
+        decipher.setAAD(Buffer.concat([bytes.subarray(0, 1), Buffer.from(ticket.object_key)]));
+        decipher.setAuthTag(bytes.subarray(13, 29));
+        return Buffer.concat([decipher.update(bytes.subarray(29)), decipher.final()]);
+      }
       const uploadPath = EP.media.upload(conversationId);
       const source = await sharp({ create: { width: 800, height: 100, channels: 3, background: '#112233' } }).png().toBuffer();
       assert.equal((await request(uploadPath, undefined, source)).status, 401);
@@ -177,16 +199,51 @@ test('schema source is replayable and supports registration transactions', { ski
       const original = EP.media.object(localImage.id, 'original');
       assert.equal((await request(preview, outsider)).status, 404);
       const image = await request(preview, peer);
-      assert.equal(image.headers.get('content-type'), 'image/webp');
       assert.equal(image.headers.get('cache-control'), 'no-store');
-      assert.equal((await sharp(Buffer.from(await image.arrayBuffer())).metadata()).width, 512);
-      assert.equal((await sharp(Buffer.from(await (await request(original, peer)).arrayBuffer())).metadata()).width, 800);
+      const localTicket = await downloadTicket(localImage.id, 'preview');
+      assert.equal(localTicket.direct_url, null);
+      assert.equal((await sharp(await decodeImage(image, localTicket)).metadata()).width, 512);
+      assert.equal((await sharp(await decodeImage(await request(original, peer), await downloadTicket(localImage.id, 'original'))).metadata()).width, 800);
+      assert.equal((await request(EP.media.download(localImage.id, 'preview'), outsider)).status, 404);
+      await business.execute("UPDATE users SET status = 'suspended' WHERE account_id = UUID_TO_BIN(?)", [peer]);
+      try {
+        assert.equal((await request(EP.media.download(localImage.id, 'preview'), peer)).status, 401);
+        assert.equal((await request(preview, peer)).status, 401);
+      } finally { await business.execute("UPDATE users SET status = 'active' WHERE account_id = UUID_TO_BIN(?)", [peer]); }
       await assert.rejects(sendMedia(localImage, 'reuse', ''), /invalid_attachment/);
       const [[location]] = await business.query('SELECT backend_id, key_prefix FROM media_objects WHERE media_id = UUID_TO_BIN(?)', [localImage.id]) as [[{ backend_id: string; key_prefix: string }], unknown];
       assert.equal(location?.backend_id, 'local');
       const stored = await localStore.get(location!.key_prefix + '/original.enc', localImage.bytes + 29);
       assert.equal(stored?.[0], 1);
       assert.equal(stored?.includes(Buffer.from('RIFF')), false);
+
+      const legacy = await upload();
+      await sendMedia(legacy, 'legacy', 'legacy image');
+      const [[legacyRow]] = await business.query('SELECT key_prefix FROM media_objects WHERE media_id = UUID_TO_BIN(?)', [legacy.id]) as [[{ key_prefix: string }], unknown];
+      const legacyKey = Buffer.from(hkdfSync('sha256', Buffer.from(key, 'base64url'), '', 'closechat/media/v1', 32));
+      const oldVariants: Record<string, { size: number; sha256: string }> = {};
+      for (const variant of ['preview', 'original'] as const) {
+        const path = EP.media.object(legacy.id, variant);
+        const plain = await decodeImage(await request(path, peer), await downloadTicket(legacy.id, variant));
+        const object = legacyRow!.key_prefix + '/' + variant + '.enc';
+        const iv = randomBytes(12);
+        const cipher = createCipheriv('aes-256-gcm', legacyKey, iv);
+        cipher.setAAD(Buffer.concat([Buffer.from([1]), Buffer.from(object)]));
+        const encrypted = Buffer.concat([cipher.update(plain), cipher.final()]);
+        const bytes = Buffer.concat([Buffer.from([1]), iv, cipher.getAuthTag(), encrypted]);
+        await localStore.delete(object);
+        await localStore.put(object, bytes);
+        oldVariants[variant] = { size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+      }
+      await business.execute('UPDATE media_objects SET descriptor = ? WHERE media_id = UUID_TO_BIN(?)',
+        [JSON.stringify({ attachment: legacy, variants: oldVariants }), legacy.id]);
+      assert.equal((await request(EP.media.download(legacy.id, 'preview'), peer)).status, 409);
+      assert.equal((await request(EP.media.object(legacy.id, 'preview'), peer)).status, 409);
+      assert.equal(await active.rekeyLegacy(legacy.id), true);
+      assert.equal(await active.rekeyLegacy(legacy.id), false);
+      const upgraded = await downloadTicket(legacy.id, 'preview');
+      assert.notEqual(upgraded.key, legacyKey.toString('base64'));
+      assert.equal((await sharp(await decodeImage(await request(EP.media.object(legacy.id, 'preview'), peer), upgraded)).metadata()).width, 512);
 
       const inline = [await upload(), await upload()];
       const ordered = inline.map((attachment, index) => ({ media_id: attachment.id, offset: index + 1 }));
@@ -247,7 +304,22 @@ test('schema source is replayable and supports registration transactions', { ski
         await sendMedia(completed, 'multipart', 'large direct image');
         const peerPreview = await request(EP.media.object(ticket.media_id, 'preview'), peer);
         assert.equal(peerPreview.status, 200);
-        assert.deepEqual(Buffer.from(await peerPreview.arrayBuffer()), small);
+        const directTicket = await downloadTicket(ticket.media_id, 'preview');
+        assert.ok(directTicket.direct_url);
+        const signed = new URL(directTicket.direct_url);
+        assert.equal(signed.origin, testS3);
+        assert.equal(signed.searchParams.get('X-Amz-Expires'), '60');
+        assert.deepEqual(await decodeImage(await fetch(signed), directTicket), small);
+        assert.deepEqual(await decodeImage(peerPreview, directTicket), small);
+        active = makeImages(firstRouter, 'relay');
+        const forcedRelay = await downloadTicket(ticket.media_id, 'preview');
+        assert.equal(forcedRelay.direct_url, null);
+        assert.deepEqual(await decodeImage(await request(EP.media.object(ticket.media_id, 'preview'), peer), forcedRelay), small);
+        active = makeImages(firstRouter);
+        await store.recall({ conversationId, senderAccountId: owner, senderDeviceId: credentials.get(owner)!.deviceId,
+          seq: (await store.conversationFor(owner, conversationId))!.last_seq, now: Date.now() });
+        assert.equal((await request(EP.media.download(ticket.media_id, 'preview'), peer)).status, 404);
+        assert.equal((await request(EP.media.object(ticket.media_id, 'preview'), peer)).status, 404);
 
         const abandonedKey = ticket.key_prefix + '/abandoned.enc';
         const abandoned = await first.startMultipart(abandonedKey, originalSize);
@@ -283,6 +355,7 @@ test('schema source is replayable and supports registration transactions', { ski
       assert.equal(recalled.filter(Boolean).length, 1);
       assert.equal((await request(preview, peer)).status, 404);
       assert.equal((await request(original, peer)).status, 404);
+      assert.equal((await request(EP.media.download(localImage.id, 'preview'), peer)).status, 404);
       const page = await readHistoryWindow(store, conversationId, { ...resolveHistoryQuery({}), viewerId: peer }, recalled.find(Boolean)!.seq, quote.stored.seq);
       assert.ok(page?.messages.find(row => row.seq === quote.stored.seq)?.content?.reply_recalled);
       assert.equal(page?.messages.find(row => row.seq === localMessage.stored.seq)?.content?.attachment, undefined);

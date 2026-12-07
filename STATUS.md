@@ -2,6 +2,30 @@
 
 最新一轮写在最前，往下是更早的轮次，判据以最新一轮的证据为准。
 
+## 2026-12-08 媒体下载开关进模板与模板纪律
+
+`CLOSECHAT_MEDIA_DOWNLOAD_MODE` 原先只出现在代码与存储文档，`.env.example` 里没有它，部署者只能反读代码补键；若补成空值，代码会静默落回 `direct`，漏写与写空表现一致。现在模板单独成段，写明两个允许取值与默认值，键值为 `direct`；`validateEnvironment` 拒绝缺失、空值与拼写错误，`tests/s0/workspace.test.ts` 增加对应断言。`pnpm run check:workspace` 与 `--local` 均通过。
+
+前置总纲新增"环境变量模板的耻辱柱"：只加读取点不加模板、模板留空值、让补齐机制替人补键却不校验、把敏感默认值写进模板四条。环境变量章节补充同名规则与判据。
+
+## 2026-12-08 会话摘要、系统行与头像明文外泄修复
+
+浏览器拿到的会话列表、历史响应与 WS 帧此前直接带 `last_message.text`、`quote_text` 和头像 base64。根因是把"服务端能解密"当成"服务端该发送明文"，并把列表摘要当展示字段而非传输字段。现在依次改为：仓储返回明文 `StoredConversationState`，线上只接受 `ConversationState`（`last_message.ciphertext`、`peer_avatar.ciphertext`）；投影实现在 `packages/shared/src/projection.ts` 单点，HTTP、WS 与夹具共用；浏览器在 `packages/frontend/src/secure-projection.ts` 单点解包，页面不再接触 `ciphertext`。
+
+覆盖范围：会话列表、打开会话、历史响应、已读回执、好友接受/删除推送、好友列表、好友请求、资料卡、自助资料读写、WS `sync.response` 与 `conversation.update`。系统行（撤回、好友接受、发送失败）本就与普通消息同一封包队列，未新增明文通道。
+
+新增 [前置 01 消息传输安全与保密边界](_audit/01-消息传输安全与保密边界.md)，其余前置章节顺延为 02–17，索引与交叉链接已核对；新增 [docs 传输保密](docs/chat/transport-secrecy.md)。
+
+验证：三包无产物类型检查通过；离线套件 156 项通过（含新增 `tests/s0/transport-secrecy.test.ts` 3 项）；网关 13 项通过（新增"帧内无明文"断言）；隔离 MySQL/Redis HTTP 集成 2 项通过。浏览器夹具新增"会话列表原始 JSON 不含 `data:image` 且摘要只有 ciphertext"断言，本机未运行 Chromium 分支。
+
+人工复测：维护者刷新现有页面后确认 `/api/v1/conversations` 响应已无明文，`last_message` 与 `peer_avatar` 只剩 ciphertext，且会话摘要、头像、撤回与好友事件显示正常。浏览器自动化分支仍待 CI 运行。
+
+## 2026-12-08 图片密文下载
+
+默认 S3 预签 GET，显式 relay 或直连失败时由同源接口中转密文。下载票据按设备密钥封包，浏览器校验并解密；封禁、撤回和受众鉴权覆盖两个入口。历史部署级密钥图片需显式轮换，无新增数据库结构。
+
+本地 MySQL/Redis 隔离 HTTP 集成 2 项通过，覆盖本地密文中转、封禁、撤回和旧图迁移。真实 S3 GET 与自动化浏览器分支本机未运行。没有改动活配置或执行历史数据迁移。流程见 [直连](docs/media/direct-download.md) 与 [中转](docs/media/ciphertext-relay.md)。
+
 ## 2026-12-08 S3 直传核对与分片上传
 
 2026-12-08 03:43:04 的最新已发送图片在 S3，媒体登记显示它走了浏览器直传及完成校验。当前开发服务提供的前端已修复旧版 variants 格式错误。init 与 complete 留在应用端，密文 PUT 使用票据指定的地址。

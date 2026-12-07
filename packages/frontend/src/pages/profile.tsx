@@ -12,6 +12,7 @@ import { matchRoute, useDocumentTitle, navigate } from '../router.tsx';
 import { api, describeError, type ProfileView } from '../api.ts';
 import { useAppToast } from '../feedback.tsx';
 import { friendsStore, setFriends, upsertConversation, useStore } from '../stores.ts';
+import { currentDeviceKey, openConversation, openFriends, openProfileView, openRequests } from '../secure-projection.ts';
 import { AppDialog, AppMenu } from '../surface-motion.tsx';
 import { AvatarView, ErrorState, LoadingState, PresenceBadge } from '../ui.tsx';
 
@@ -52,7 +53,9 @@ function useProfile(username: string, card: boolean, authenticated: boolean) {
   useEffect(() => {
     let active = true;
     setResult({});
-    void api.profileOf(username, card).then(profile => {
+    const key = currentDeviceKey();
+    if (!key) return;
+    void api.profileOf(username, card).then(wire => openProfileView(key, wire)).then(profile => {
       if (active) setResult({ profile });
     }).catch(error => {
       if (active) setResult({ error: describeError(error) });
@@ -74,7 +77,8 @@ function ProfileActions({ profile, refresh, onClose }: { profile: ProfileView; r
     try {
       if (action === 'message') {
         const opened = await api.openConversation(profile.username);
-        if (opened.conversation) upsertConversation(opened.conversation);
+        const key = currentDeviceKey();
+        if (opened.conversation && key) upsertConversation(await openConversation(key, opened.conversation));
         onClose?.();
         navigate('/messages/' + opened.conversation_id);
         return;
@@ -82,7 +86,8 @@ function ProfileActions({ profile, refresh, onClose }: { profile: ProfileView; r
       const result = await api.friendAction(action, profile.username);
       setRelationship(result.status === 'accepted' ? 'friend' : result.status === 'pending_out' ? 'pending_out' : 'available');
       const [friends, requests] = await Promise.all([api.friends(), api.requests()]);
-      setFriends(friends.friends, requests.requests);
+      const key = currentDeviceKey();
+      if (key) setFriends(await openFriends(key, friends.friends), await openRequests(key, requests.requests));
       refresh();
     } catch (error) { toast.error('好友操作失败', error); }
     finally { setBusy(false); }

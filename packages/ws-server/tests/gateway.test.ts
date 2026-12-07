@@ -168,6 +168,13 @@ test('a committed message is acknowledged and delivered sealed to the peer', asy
   assert.equal(incoming.message.seq, 1);
   const body = JSON.parse(receiver.open(Buffer.from(incoming.message.ciphertext, 'base64')).toString('utf8'));
   assert.equal(body.text, 'hello');
+  // Conversation metadata is projected per device: the list must not carry plaintext either.
+  const update = await a.next(frame => frame.type === 'conversation.update' && frame.conversation.conversation_id === 'conv-1', 'conversation update');
+  const summary = update.conversation.last_message;
+  assert.ok(summary);
+  assert.equal('text' in summary, false, 'summary text must be sealed on the wire');
+  assert.equal(typeof summary.ciphertext, 'string');
+  assert.equal(JSON.stringify(update.conversation).includes('hello'), false, 'preview plaintext leaked into the frame');
   // The recipient envelope must be sealed with the recipient key, so the sender cannot open it.
   assert.throws(() => sender.open(Buffer.from(incoming.message.ciphertext, 'base64')));
 });

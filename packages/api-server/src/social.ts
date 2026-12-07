@@ -9,12 +9,13 @@ import type { MySqlChatStore } from './mysql-store.ts';
 import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { normalizeUsername, parseAvatarDataUrl, projectExactDiscovery, projectProfile, updateProfile, type ProfileRecord } from '@closechat/shared/profile';
-import type { ConversationState, FriendState, Presence, ServerFrame } from '@closechat/shared/protocol';
-import { readHistoryWindow, resolveHistoryQuery, type MessageStore, type StoredMessage } from '@closechat/shared/chat-store';
+import type { ConversationState, DeviceCiphertext, FriendState, Presence, ServerFrame } from '@closechat/shared/protocol';
+import { readHistoryWindow, resolveHistoryQuery, type MessageStore, type StoredConversationState, type StoredMessage } from '@closechat/shared/chat-store';
 import { EP } from '@closechat/shared/endpoints';
 
 export interface SocialEvents {
   toAccount(accountId: string, frame: ServerFrame): void;
+  toAccountDevices(accountId: string, project: (deviceId: string) => Promise<ServerFrame>): Promise<void>;
   publishMessage(message: StoredMessage): Promise<void>;
 }
 
@@ -24,6 +25,9 @@ export interface SocialDeps {
   lookupLimit?: (remoteAddress: string, username: string) => Promise<{ allowed: boolean; retryAfterSeconds?: number }>;
   /** Daily rename budget; undefined disables renaming rather than allowing it unpoliced. */
   renameLimit?: (accountId: string, consume: boolean) => Promise<{ allowed: boolean; remaining: number }>;
+  sealForDevice: (deviceId: string, plaintext: Buffer) => Promise<string>;
+  projectConversation: (state: StoredConversationState, deviceId: string) => Promise<ConversationState>;
+  projectAvatar: (avatar: string | null, deviceId: string) => Promise<DeviceCiphertext | null>;
   history: (messages: StoredMessage[], deviceId: string) => Promise<Array<{ seq: number; ciphertext: string; sender: string; at: number; anchor_seq?: number }>>;
   presence: (accountIds: readonly string[]) => Promise<Record<string, Presence>>;
   events: SocialEvents;
@@ -103,7 +107,8 @@ async function admitProfileRead(ctx: any, deps: SocialDeps, username: string): P
   return false;
 }
 
-export async function handleProfileRead(ctx: any, deps: SocialDeps, viewerId: string | null, username: string): Promise<void> {
+export async function handleProfileRead(ctx: any, deps: SocialDeps, reader: { sub: string; deviceId: string } | null, username: string): Promise<void> {
+  const viewerId = reader?.sub ?? null;
   const name = normalizeUsername(username);
   if (name && !await admitProfileRead(ctx, deps, name)) return;
   const row = name ? await findByUsername(deps.pool, name) : null;
@@ -127,7 +132,7 @@ export async function handleProfileRead(ctx: any, deps: SocialDeps, viewerId: st
     const statuses = await deps.presence([row.account_id]).catch((): Record<string, Presence> => ({}));
     view.presence = statuses[row.account_id] ?? 'unknown';
   }
-  ctx.body = { code: 0, message: 'ok', data: { ...view, avatar: view.avatar?.base64 ?? null, relationship, homepageAvailable: Boolean(homepage) } };
+  ctx.body = { code: 0, message: 'ok', data: { ...view, avatar: reader ? await deps.projectAvatar(view.avatar?.base64 ?? null, reader.deviceId) : null, relationship, homepageAvailable: Boolean(homepage) } };
 }
 
 export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: string; deviceId: string }): Promise<boolean> {
@@ -150,7 +155,7 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
       ? await deps.renameLimit(claims.sub, false).catch(() => ({ allowed: true, remaining: 0 }))
       : { allowed: true, remaining: 0 };
     ctx.body = { code: 0, message: 'ok', data: { account_id: row.account_id, username: row.username,
-      nickname: row.nickname, bio: row.bio, joined_at: new Date(Number(row.joined_at_ms)).toISOString(), avatar: row.avatar_base64,
+      nickname: row.nickname, bio: row.bio, joined_at: new Date(Number(row.joined_at_ms)).toISOString(), avatar: await deps.projectAvatar(row.avatar_base64, claims.deviceId),
       privacy: profilePrivacy(row), username_changes_remaining: renameBudget.remaining } };
     return true;
   }
@@ -215,7 +220,7 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
     );
     ctx.body = { code: 0, message: 'Profile updated', data: { account_id: result.profile.accountId,
       username: renamed ?? result.profile.username, nickname: result.profile.nickname, bio: result.profile.bio,
-      joined_at: result.profile.joinedAt, avatar: normalized, privacy: result.profile.privacy,
+      joined_at: result.profile.joinedAt, avatar: await deps.projectAvatar(normalized, claims.deviceId), privacy: result.profile.privacy,
       username_changes_remaining: remaining } };
     return true;
   }
@@ -228,7 +233,7 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
     const result = projectExactDiscovery(canonical, row ? profileFromRow(row) : null, {
       accountId: claims.sub, friendship: relation === 'accepted' ? 'friend' : relation.startsWith('pending') ? 'pending' : 'available',
     });
-    ctx.body = { code: 0, message: 'ok', data: { result: result ? { ...result, avatar: result.avatar?.base64 ?? null } : null } };
+    ctx.body = { code: 0, message: 'ok', data: { result: result ? { ...result, avatar: await deps.projectAvatar(result.avatar?.base64 ?? null, claims.deviceId) } : null } };
     return true;
   }
 
@@ -237,20 +242,20 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
   if (path === EP.friends.list && method === 'GET') {
     const friends = await deps.store.friendsOf(claims.sub);
     const statuses = await deps.presence(friends.map(friend => friend.account_id)).catch((): Record<string, Presence> => ({}));
-    const data: FriendState[] = friends.map(friend => ({
-      account_id: friend.account_id, username: friend.username, nickname: friend.nickname, avatar: friend.avatar,
+    const data: FriendState[] = await Promise.all(friends.map(async friend => ({
+      account_id: friend.account_id, username: friend.username, nickname: friend.nickname, avatar: await deps.projectAvatar(friend.avatar, claims.deviceId),
       presence: friend.shares_presence ? statuses[friend.account_id] ?? 'offline' : 'unknown',
-    }));
+    })));
     ctx.body = { code: 0, message: 'ok', data: { friends: data } };
     return true;
   }
 
   if (path === EP.friends.requests && method === 'GET') {
     const requests = await deps.store.pendingRequests(claims.sub);
-    ctx.body = { code: 0, message: 'ok', data: { requests: requests.map(request => ({
+    ctx.body = { code: 0, message: 'ok', data: { requests: await Promise.all(requests.map(async request => ({
       account_id: request.account_id, username: request.username, nickname: request.nickname,
-      avatar: request.avatar, requested_at: request.requested_at,
-    })) } };
+      avatar: await deps.projectAvatar(request.avatar, claims.deviceId), requested_at: request.requested_at,
+    }))) } };
     return true;
   }
 
@@ -280,12 +285,14 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
       );
       const requester = await deps.pool.execute('SELECT username, nickname, avatar_base64 FROM users WHERE account_id = UUID_TO_BIN(?) LIMIT 1', [claims.sub]);
       const info = (requester[0] as Array<{ username: string; nickname: string; avatar_base64: string | null }>)[0];
-      deps.events.toAccount(peer.account_id, {
+      // The request carries the same sealed avatar as the list; plaintext would leak it again.
+      const avatar = info?.avatar_base64 ?? null;
+      await deps.events.toAccountDevices(peer.account_id, async deviceId => ({
         type: 'friend.request', request: {
           account_id: claims.sub, username: info?.username ?? '', nickname: info?.nickname ?? '',
-          avatar: info?.avatar_base64 ?? null, requested_at: Date.now(),
+          avatar: await deps.projectAvatar(avatar, deviceId), requested_at: Date.now(),
         },
-      });
+      }));
       ctx.body = { code: 0, message: 'requested', data: { status: 'pending_out' } };
       return true;
     }
@@ -313,7 +320,7 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
 
   if (path === EP.conversations.list && method === 'GET') {
     const conversations = await deps.store.listConversations(claims.sub);
-    ctx.body = { code: 0, message: 'ok', data: { conversations: await decorate(deps, claims.sub, conversations) } };
+    ctx.body = { code: 0, message: 'ok', data: { conversations: await Promise.all((await decorate(deps, claims.sub, conversations)).map(state => deps.projectConversation(state, claims.deviceId))) } };
     return true;
   }
 
@@ -327,7 +334,7 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
     }
     const conversationId = await openConversation(deps.pool, claims.sub, peer.account_id);
     const state = await deps.store.conversationFor(claims.sub, conversationId);
-    ctx.body = { code: 0, message: 'ok', data: { conversation_id: conversationId, conversation: state ? (await decorate(deps, claims.sub, [state]))[0] : null } };
+    ctx.body = { code: 0, message: 'ok', data: { conversation_id: conversationId, conversation: state ? await deps.projectConversation((await decorate(deps, claims.sub, [state]))[0]!, claims.deviceId) : null } };
     return true;
   }
 
@@ -345,7 +352,7 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
     if (!window) { write(404, 'not_found', 'Message is unavailable'); return true; }
     const messages = await deps.history(window.messages, claims.deviceId);
     ctx.body = { code: 0, message: 'ok', data: {
-      messages, conversation: (await decorate(deps, claims.sub, [state]))[0],
+      messages, conversation: await deps.projectConversation((await decorate(deps, claims.sub, [state]))[0]!, claims.deviceId),
       has_more: window.hasOlder, next_before: messages[0]?.seq ?? null,
       has_newer: window.hasNewer, next_after: messages.at(-1)?.seq ?? null,
     } };
@@ -359,8 +366,9 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
     const state = await deps.store.markRead(claims.sub, conversationId, seq).catch(() => null);
     if (!state) { write(403, 'not_a_member', 'Conversation is unavailable'); return true; }
     const decorated = (await decorate(deps, claims.sub, [state]))[0]!;
-    deps.events.toAccount(claims.sub, { type: 'conversation.update', conversation: decorated });
-    ctx.body = { code: 0, message: 'ok', data: { conversation: decorated } };
+    const projected = await deps.projectConversation(decorated, claims.deviceId);
+    deps.events.toAccount(claims.sub, { type: 'conversation.update', conversation: projected });
+    ctx.body = { code: 0, message: 'ok', data: { conversation: projected } };
     return true;
   }
 
@@ -373,7 +381,7 @@ function fieldOf(error: string): string {
 }
 
 /** Presence is shown only for friends that opted in; everything else stays unknown. */
-export async function decorate(deps: SocialDeps, viewerId: string, conversations: ConversationState[]): Promise<ConversationState[]> {
+export async function decorate(deps: SocialDeps, viewerId: string, conversations: StoredConversationState[]): Promise<StoredConversationState[]> {
   const friends = await deps.store.friendsOf(viewerId);
   // Presence is a soft signal. Redis failure must not turn a readable history into 503.
   const statuses = await deps.presence(conversations.map(conversation => conversation.peer_account_id))
@@ -394,10 +402,11 @@ async function pushAccepted(deps: SocialDeps, accountId: string, peerId: string)
     );
     const info = (rows as Array<{ account_id: string; username: string; nickname: string; avatar_base64: string | null; shares_presence: number }>)[0];
     if (!info) continue;
-    deps.events.toAccount(owner, { type: 'friend.accepted', friend: {
+    const avatar = info.avatar_base64;
+    await deps.events.toAccountDevices(owner, async deviceId => ({ type: 'friend.accepted', friend: {
       account_id: info.account_id, username: info.username, nickname: info.nickname,
-      avatar: info.avatar_base64 ?? null, presence: info.shares_presence ? 'online' : 'unknown',
-    } });
+      avatar: await deps.projectAvatar(avatar, deviceId), presence: info.shares_presence ? 'online' : 'unknown',
+    } }));
   }
 }
 
@@ -406,7 +415,9 @@ async function pushConversations(deps: SocialDeps, accountId: string, peerId: st
   for (const owner of [accountId, peerId]) {
     for (const conversation of await deps.store.listConversations(owner)) {
       if (conversation.peer_account_id !== (owner === accountId ? peerId : accountId)) continue;
-      deps.events.toAccount(owner, { type: 'conversation.update', conversation: (await decorate(deps, owner, [conversation]))[0]! });
+      const state = (await decorate(deps, owner, [conversation]))[0]!;
+      await deps.events.toAccountDevices(owner, deviceId => deps.projectConversation(state, deviceId)
+        .then(conversation => ({ type: 'conversation.update', conversation }) as const));
     }
   }
 }

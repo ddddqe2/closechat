@@ -202,4 +202,4 @@ node scripts/check-browser-fixture.mjs
 
 ## CI
 
-[CI 工作流](../../.github/workflows/ci.yml) 运行工作区检查、无输出类型检查、聊天与管理双入口构建，以及隔离集成。集成任务下载同一次 workflow 的前端产物，启动三个 MySQL 实例、Redis 和两个 S3 夹具桶，并在 Chromium 验证远距引用、图片占位和实时撤回。
+[CI 工作流](../../.github/workflows/ci.yml) 运行工作区检查、无输出类型检查、聊天与管理双入口构建，以及隔离集成。集成任务下载同一次 workflow 的前端产物，启动三个 MySQL 实例、Redis 和两个 S3 夹具桶，并在 Chromium 验证远距引用、图片占位和实时撤回。下载夹具要求大图直接命中隔离 S3 GET，不能由中转掩盖失败；缩略图直连主动阻断后必须走密文中转，并由浏览器解密。HTTP 集成检查非成员、封禁与撤回拒绝下载，离线夹具检查密文损坏不出图。

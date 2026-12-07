@@ -78,6 +78,12 @@ export function validateEnvironment(env: Record<string, string>, local = false):
       if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error();
     } catch { errors.push('Expected an HTTP(S) public media origin or path in ' + key); }
   }
+  // Behaviour toggles are values, not booleans: an omitted or empty entry must fail here
+  // instead of silently falling back to a default nobody documented.
+  const downloadMode = read('MEDIA_DOWNLOAD_MODE');
+  if (downloadMode !== 'direct' && downloadMode !== 'relay') {
+    errors.push('CLOSECHAT_MEDIA_DOWNLOAD_MODE must be direct or relay');
+  }
   const s3PathStyle = read('S3_FORCE_PATH_STYLE');
   if (s3PathStyle && s3PathStyle !== '0' && s3PathStyle !== '1') errors.push('CLOSECHAT_S3_FORCE_PATH_STYLE must be 0 or 1');
 

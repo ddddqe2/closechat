@@ -9,10 +9,11 @@ import type { Duplex } from 'node:stream';
 import { randomBytes } from 'node:crypto';
 import {
   parseClientFrame, parseSendMessageBody, PROTOCOL_VERSION,
-  type ClientFrame, type ConversationState, type DeliveredMessage, type ErrorCode, type FriendState,
+  type ClientFrame, type ConversationState, type DeliveredMessage, type DeviceCiphertext, type ErrorCode, type FriendState,
   type Presence, type ServerFrame,
 } from '@closechat/shared/protocol';
-import { messageContent, type DeviceKeyStore, type MessageStore, type StoredMessage } from '@closechat/shared/chat-store';
+import { messageContent, type DeviceKeyStore, type MessageStore, type StoredConversationState, type StoredMessage } from '@closechat/shared/chat-store';
+import { projectAvatar, projectConversation as projectWire, sealValue as sealWire } from '@closechat/shared/projection';
 import { MemoryPresence, type PresenceStore } from './presence.ts';
 
 export interface Authenticator {
@@ -261,12 +262,25 @@ export class ChatGateway {
     }
   }
 
-  private async decorateConversation(accountId: string, state: ConversationState): Promise<ConversationState> {
+  private readonly sealBytes = (deviceId: string, plaintext: Uint8Array): Promise<string> =>
+    this.options.keys.sealForDevice(deviceId, Buffer.from(plaintext));
+
+  /** Seals one projection value with the device key; the wire never carries plaintext metadata. */
+  private sealValue(deviceId: string, value: unknown): Promise<DeviceCiphertext> {
+    return sealWire(this.sealBytes, deviceId, value);
+  }
+
+  private async projectConversation(accountId: string, state: StoredConversationState, deviceId: string): Promise<ConversationState> {
     // Presence is visible only when the peer is a friend and shares it; the flag belongs to the viewer's friend row.
     const friends = await this.options.store.friendsOf(accountId).catch(() => []);
     const shares = friends.find(friend => friend.account_id === state.peer_account_id)?.shares_presence ?? false;
     const presence: Presence = shares ? await this.presence.statusOf(state.peer_account_id).catch(() => 'unknown' as Presence) : 'unknown';
-    return { ...state, presence };
+    return projectWire(state, presence, deviceId, this.sealBytes);
+  }
+
+  /** Pushes one frame per live device of an account, projecting it with that device's key. */
+  async emitForDevices(accountId: string, project: (deviceId: string) => Promise<ServerFrame>): Promise<void> {
+    for (const session of this.socketsOf(accountId)) this.send(session.socket, await project(session.deviceId));
   }
 
   private async seal(message: StoredMessage, deviceId: string): Promise<string | null> {
@@ -376,7 +390,7 @@ export class ChatGateway {
           ...(stored.anchorSeq === undefined ? {} : { anchor_seq: stored.anchorSeq }),
         } });
         const conversation = await this.options.store.conversationFor(accountId, stored.conversation_id);
-        if (conversation) this.send(live.socket, { type: 'conversation.update', conversation: await this.decorateConversation(accountId, conversation) });
+        if (conversation) this.send(live.socket, { type: 'conversation.update', conversation: await this.projectConversation(accountId, conversation, deviceId) });
       }
     }
   }
@@ -423,27 +437,28 @@ export class ChatGateway {
     const friends = await this.options.store.friendsOf(session.accountId).catch(() => []);
     const requests = await this.options.store.pendingRequests(session.accountId).catch(() => []);
     const statuses: Record<string, Presence> = await this.presence.statusOfMany(friends.map(friend => friend.account_id)).catch(() => ({}));
-    const friendStates: FriendState[] = friends.map(friend => ({
-      account_id: friend.account_id, username: friend.username, nickname: friend.nickname, avatar: friend.avatar,
+    const friendStates: FriendState[] = await Promise.all(friends.map(async friend => ({
+      account_id: friend.account_id, username: friend.username, nickname: friend.nickname,
+      avatar: await projectAvatar(this.sealBytes, friend.avatar, session.deviceId),
       presence: friend.shares_presence ? statuses[friend.account_id] ?? 'offline' : 'unknown',
-    }));
+    })));
     const conversations = await Promise.all((await this.options.store.listConversations(session.accountId))
-      .map(conversation => this.decorateConversation(session.accountId, conversation)));
+      .map(conversation => this.projectConversation(session.accountId, conversation, session.deviceId)));
     this.send(session.socket, {
       type: 'sync.response', request_id: frame.request_id, messages,
-      conversations, friends: friendStates, requests: requests.map(request => ({
+      conversations, friends: friendStates, requests: await Promise.all(requests.map(async request => ({
         account_id: request.account_id, username: request.username, nickname: request.nickname,
-        avatar: request.avatar, requested_at: request.requested_at,
-      })), presence: statuses, cursor: messages.at(-1)?.seq ?? 0,
+        avatar: await projectAvatar(this.sealBytes, request.avatar, session.deviceId),
+        requested_at: request.requested_at,
+      }))), presence: statuses, cursor: messages.at(-1)?.seq ?? 0,
     });
   }
 
   private async onRead(session: Session, frame: Extract<ClientFrame, { type: 'message.read' }>): Promise<void> {
     const state = await this.options.store.markRead(session.accountId, frame.conversation_id, frame.seq).catch(() => null);
     if (!state) return;
-    const decorated = await this.decorateConversation(session.accountId, state);
     for (const device of this.socketsOf(session.accountId)) {
-      this.send(device.socket, { type: 'conversation.update', conversation: decorated });
+      this.send(device.socket, { type: 'conversation.update', conversation: await this.projectConversation(session.accountId, state, device.deviceId) });
     }
   }
 

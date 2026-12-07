@@ -33,7 +33,7 @@ export interface ChatApiDependencies {
   ensureDevice?: (accountId: string, deviceId: string, label: string) => Promise<boolean>;
   handshake?: DeviceHandshake;
   authenticate?: (ctx: Koa.Context) => AccessClaims | null | Promise<AccessClaims | null>;
-  profileRead?: (ctx: Koa.Context, viewerId: string | null, username: string) => Promise<void>;
+  profileRead?: (ctx: Koa.Context, viewer: AccessClaims | null, username: string) => Promise<void>;
   social?: (ctx: Koa.Context, claims: AccessClaims) => Promise<boolean>;
   media?: (ctx: Koa.Context, claims: AccessClaims, path: string) => Promise<boolean>;
   adminPath?: string;
@@ -190,7 +190,7 @@ export function createChatApi(dependencies: ChatApiDependencies): Koa {
         writeError(ctx, 401, 'auth_required', 'Authentication required');
         return;
       }
-      await dependencies.profileRead(ctx, claims?.sub ?? null, path.slice(EP.profile.names.length + 1));
+      await dependencies.profileRead(ctx, claims ?? null, path.slice(EP.profile.names.length + 1));
       return;
     }
     if ((pathWithin(path, API_BASE_PATH + '/friends') || pathWithin(path, API_BASE_PATH + '/conversations') || path === EP.profile.self || pathWithin(path, API_BASE_PATH + '/profiles')) && dependencies.social && dependencies.authenticate) {

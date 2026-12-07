@@ -3,7 +3,13 @@
  * Stored messages carry plaintext bodies; sealing for a device happens at the edge.
  */
 import type { MessageHeader } from './crypto.ts';
-import { placedImages, type ChatType, type ConversationState, type MediaPlacement, type MessageContent, type SystemMessage } from './protocol.ts';
+import type { ConversationState, MessagePreview } from './protocol.ts';
+import { placedImages, type ChatType, type MediaPlacement, type MessageContent, type SystemMessage } from './protocol.ts';
+
+export type StoredConversationState = Omit<ConversationState, 'peer_avatar' | 'last_message'> & {
+  peer_avatar: string | null;
+  last_message: Omit<MessagePreview, 'ciphertext'> & { text: string } | null;
+};
 
 export interface AppendInput {
   conversationId: string;
@@ -135,9 +141,9 @@ export interface MessageStore {
   recall(input: RecallInput): Promise<StoredMessage | null>;
   appendSystem(input: SystemMessageInput): Promise<StoredMessage | null>;
   history(conversationId: string, query: HistoryQuery): Promise<StoredMessage[]>;
-  conversationFor(accountId: string, conversationId: string): Promise<ConversationState | null>;
-  listConversations(accountId: string): Promise<ConversationState[]>;
-  markRead(accountId: string, conversationId: string, seq: number): Promise<ConversationState>;
+  conversationFor(accountId: string, conversationId: string): Promise<StoredConversationState | null>;
+  listConversations(accountId: string): Promise<StoredConversationState[]>;
+  markRead(accountId: string, conversationId: string, seq: number): Promise<StoredConversationState>;
   confirmDelivery(deviceId: string, messageIds: readonly string[]): Promise<void>;
   drain(deviceId: string, cursor: number, limit: number): Promise<StoredMessage[]>;
   isFriend(accountId: string, conversationId: string): Promise<boolean>;

@@ -4,8 +4,8 @@
  * exposing long-lived credentials to page script.
  */
 import { EP } from '@closechat/shared/endpoints';
-import type { ImageAttachment } from '@closechat/shared/protocol';
-import type { HandshakeTransport } from '@closechat/shared/client-crypto';
+import { MAX_IMAGE_UPLOAD_BYTES, type ConversationState, type DeviceCiphertext, type FriendRequestState, type FriendState, type ImageAttachment, type ImageDownloadTicket } from '@closechat/shared/protocol';
+import { base64ToBytes, openMessage, type HandshakeTransport } from '@closechat/shared/client-crypto';
 
 export interface SessionIdentity {
   account_id: string;
@@ -55,6 +55,12 @@ export interface Friend {
   avatar: string | null;
   presence: 'online' | 'offline' | 'unknown';
 }
+
+export type WireProfile = Omit<UserProfile, 'avatar'> & { avatar: DeviceCiphertext | null };
+export type WireProfileView = Omit<ProfileView, 'avatar'> & { avatar: DeviceCiphertext | null };
+export type WireFriend = FriendState;
+export type WireFriendRequest = FriendRequestState;
+export type WireConversation = ConversationState;
 
 export interface FriendRequest {
   account_id: string;
@@ -190,16 +196,16 @@ export const api = {
     dh: (serverNonce: string, encryptedParams: string) => send<{ g: number; dhPrime: string; gA: string; sealed: string }>(EP.auth.handshake + '/dh', { server_nonce: serverNonce, encrypted_params: encryptedParams }),
     complete: (serverNonce: string, encryptedGB: string) => send<{ authKeyId: string }>(EP.auth.handshake + '/complete', { server_nonce: serverNonce, encrypted_g_b: encryptedGB }),
   } as HandshakeTransport,
-  profile: () => call<UserProfile>(EP.profile.self),
+  profile: () => call<WireProfile>(EP.profile.self),
   updateProfile: (patch: { username?: string; nickname?: string; bio?: string; avatar?: string | null; privacy?: Partial<PrivacySettings> }) =>
-    call<UserProfile>(EP.profile.self, { method: 'PATCH', body: JSON.stringify(patch) }),
-  lookup: (username: string) => call<{ result: { username: string; avatar: string | null; relationship: 'available' | 'friend' | 'pending' | 'self' } | null }>(EP.profile.lookup + '?username=' + encodeURIComponent(username)),
-  profileOf: (username: string, card = false) => call<ProfileView>(EP.profile.byUsername(username) + (card ? '?view=card' : '')),
-  friends: () => call<{ friends: Friend[] }>(EP.friends.list),
-  requests: () => call<{ requests: FriendRequest[] }>(EP.friends.requests),
+    call<WireProfile>(EP.profile.self, { method: 'PATCH', body: JSON.stringify(patch) }),
+  lookup: (username: string) => call<{ result: (WireProfileView & { relationship: 'available' | 'friend' | 'pending' | 'self' }) | null }>(EP.profile.lookup + '?username=' + encodeURIComponent(username)),
+  profileOf: (username: string, card = false) => call<WireProfileView>(EP.profile.byUsername(username) + (card ? '?view=card' : '')),
+  friends: () => call<{ friends: WireFriend[] }>(EP.friends.list),
+  requests: () => call<{ requests: WireFriendRequest[] }>(EP.friends.requests),
   friendAction: (action: 'request' | 'accept' | 'reject' | 'remove', username: string) => send<{ status: string }>(EP.friends[action], { username }),
-  conversations: () => call<{ conversations: Conversation[] }>(EP.conversations.list),
-  openConversation: (username: string) => send<{ conversation_id: string; conversation: Conversation | null }>(EP.conversations.open, { username }),
+  conversations: () => call<{ conversations: WireConversation[] }>(EP.conversations.list),
+  openConversation: (username: string) => send<{ conversation_id: string; conversation: WireConversation | null }>(EP.conversations.open, { username }),
   initImage: (conversationId: string, input: { width: number; height: number; original: { size: number }; preview: { size: number } }, signal?: AbortSignal) =>
     call<ImageUploadTicket>(EP.media.uploadInit(conversationId), { method: 'POST', body: JSON.stringify({
       width: input.width, height: input.height, variants: { original: input.original, preview: input.preview }, multipart: true,
@@ -218,12 +224,49 @@ export const api = {
   uploadImage: (conversationId: string, file: Blob, signal?: AbortSignal) => call<ImageAttachment>(EP.media.upload(conversationId), {
     method: 'POST', body: file, headers: { 'content-type': 'application/octet-stream' }, ...(signal ? { signal } : {}),
   }),
-  async image(mediaId: string, variant: 'preview' | 'original', signal: AbortSignal): Promise<Blob> {
-    const response = await request(EP.media.object(mediaId, variant), { signal });
-    if (!response.ok || response.headers.get('content-type')?.split(';')[0] !== 'image/webp') {
-      throw new ApiError('media_unavailable', response.status, '图片暂时无法加载');
+  async image(mediaId: string, variant: 'preview' | 'original', authKey: Uint8Array, signal: AbortSignal): Promise<Blob> {
+    const { ciphertext } = await call<{ ciphertext: string }>(EP.media.download(mediaId, variant), { signal, cache: 'no-store' });
+    const payload = await openMessage(authKey, base64ToBytes(ciphertext), 'server-to-client');
+    const ticket = JSON.parse(new TextDecoder().decode(payload)) as ImageDownloadTicket;
+    if (ticket.media_id !== mediaId || ticket.variant !== variant || !Number.isSafeInteger(ticket.size)
+        || ticket.size <= 29 || ticket.size > MAX_IMAGE_UPLOAD_BYTES + 29 || !/^[a-f0-9]{64}$/.test(ticket.sha256)) {
+      throw new Error('invalid_image_ticket');
     }
-    return response.blob();
+    const key = await crypto.subtle.importKey('raw', Uint8Array.from(base64ToBytes(ticket.key)), 'AES-GCM', false, ['decrypt']);
+    async function decode(response: Response): Promise<Blob> {
+      if (response.status !== 200 || response.headers.get('content-type')?.split(';')[0] !== 'application/octet-stream' || !response.body) {
+        throw new ApiError('media_unavailable', response.status, '图片暂时无法加载');
+      }
+      const reader = response.body.getReader();
+      const bytes = new Uint8Array(ticket.size);
+      let offset = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (offset + value.length > bytes.length) throw new Error('invalid_image_size');
+          bytes.set(value, offset);
+          offset += value.length;
+        }
+      } finally { await reader.cancel().catch(() => undefined); }
+      if (offset !== bytes.length || bytes[0] !== 1) throw new Error('invalid_image_envelope');
+      const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join('');
+      if (hash !== ticket.sha256) throw new Error('invalid_image_digest');
+      const sealed = new Uint8Array(bytes.length - 13);
+      sealed.set(bytes.subarray(29));
+      sealed.set(bytes.subarray(13, 29), bytes.length - 29);
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.subarray(1, 13),
+        additionalData: new Uint8Array([1, ...new TextEncoder().encode(ticket.object_key)]) }, key, sealed);
+      signal.throwIfAborted();
+      return new Blob([plain], { type: 'image/webp' });
+    }
+    if (ticket.direct_url) {
+      try {
+        return await decode(await fetch(ticket.direct_url, { credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+          cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) }));
+      } catch { signal.throwIfAborted(); }
+    }
+    return decode(await request(EP.media.object(mediaId, variant), { signal, cache: 'no-store' }));
   },
   history: (conversationId: string, query: { before_seq?: number; after_seq?: number; around_seq?: number; limit?: number } = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();

@@ -21,6 +21,7 @@ export interface MediaStore {
   delete(key: string): Promise<void>;
   probe(): Promise<void | 'restricted'>;
   presignPut?(key: string, size: number): Promise<string>;
+  presignGet?(key: string): Promise<string>;
   startMultipart?(key: string, size: number): Promise<MultipartTarget>;
   completeMultipart?(key: string, size: number, uploadId: string): Promise<void>;
   abortMultipart?(key: string, uploadId: string): Promise<void>;
@@ -48,6 +49,7 @@ const failureThreshold = 3;
 const s3DefaultEndpoint = 'https://cn-nb2.rains3.com';
 const s3DefaultRegion = 'cn-nb2';
 const uploadTtlSeconds = 900;
+export const downloadTtlSeconds = 60;
 
 function objectKey(key: string): string {
   if (!validKey.test(key)) throw new Error('invalid_media_key');
@@ -193,6 +195,14 @@ export class S3MediaStore implements MediaStore {
       credentials: { accessKeyId: parsed.accessKeyId, secretAccessKey: parsed.secretAccessKey }, maxAttempts: 1,
       requestChecksumCalculation: 'WHEN_REQUIRED', responseChecksumValidation: 'WHEN_REQUIRED',
     });
+  }
+
+  async presignGet(key: string): Promise<string> {
+    const url = await getSignedUrl(this.client, new GetObjectCommand({
+      Bucket: this.bucket, Key: objectKey(key), ResponseContentDisposition: 'attachment',
+      ResponseContentType: 'application/octet-stream', ResponseCacheControl: 'private, no-store',
+    }), { expiresIn: downloadTtlSeconds });
+    return deliverOnPublicBase(url, this.publicBase, this.bucket);
   }
 
   async presignPut(key: string, size: number): Promise<string> {
@@ -430,6 +440,10 @@ export class MediaStorage {
 
   async writeLocal(key: string, bytes: Buffer): Promise<void> {
     await this.local.put(key, bytes);
+  }
+
+  async signDownload(backendId: string, key: string): Promise<string | null> {
+    return await this.locations.get(backendId)?.presignGet?.(key) ?? null;
   }
 
   async get(backendId: string, key: string, size: number, sha256: string): Promise<Buffer | null> {

@@ -4,10 +4,11 @@
  */
 import { useState } from 'react';
 import { Button, Field, Input, Spinner, Text, makeStyles, tokens } from '@fluentui/react-components';
-import { ApiError, api } from '../api.ts';
+import { ApiError, api, type UserProfile } from '../api.ts';
 import { useAppToast } from '../feedback.tsx';
 import { forgetFingerprint, rememberedFingerprint, saveProfile, signOut } from '../session.ts';
 import { sessionStore } from '../stores.ts';
+import { currentDeviceKey, openProfile } from '../secure-projection.ts';
 import { formatJoined } from '../format.ts';
 import { navigate } from '../router.tsx';
 import { AvatarField, BioField, NicknameField, PrivacyFields, draftFrom, type ProfileDraft } from '../profile-fields.tsx';
@@ -46,10 +47,12 @@ export function SettingsPage() {
     setErrors({});
     try {
       const renaming = usernameDraft.trim() !== profile.username;
-      const updated = await api.updateProfile({
+      const wire = await api.updateProfile({
         ...(renaming ? { username: usernameDraft.trim() } : {}),
         nickname: draft.nickname, bio: draft.bio, avatar: draft.avatar, privacy: draft.privacy,
       });
+      const key = currentDeviceKey();
+      const updated = key ? await openProfile(key, wire) : { ...wire, avatar: null } as UserProfile;
       saveProfile(updated);
       setDraft(draftFrom(updated));
       setUsernameDraft(updated.username);

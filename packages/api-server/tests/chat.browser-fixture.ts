@@ -81,7 +81,22 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   } } });
   const social: SocialDeps = {
     pool, store, presence: async () => ({}),
-    events: { toAccount: (id, frame) => gateway.emit(id, frame), publishMessage: message => gateway.publishCommitted(message) },
+    events: {
+      toAccount: (id, frame) => gateway.emit(id, frame),
+      toAccountDevices: (id, project) => gateway.emitForDevices(id, project),
+      publishMessage: message => gateway.publishCommitted(message),
+    },
+    sealForDevice: (deviceId, plaintext) => store.sealForDevice(deviceId, plaintext),
+    projectConversation: async (state, deviceId) => {
+      const seal = async (value: unknown) => ({ ciphertext: await store.sealForDevice(deviceId, Buffer.from(JSON.stringify(value))) });
+      return { ...state, presence: 'unknown' as const,
+        peer_avatar: state.peer_avatar ? await seal({ avatar: state.peer_avatar }) : null,
+        last_message: state.last_message ? { seq: state.last_message.seq, at: state.last_message.at,
+          sender_account_id: state.last_message.sender_account_id,
+          ciphertext: (await seal({ text: state.last_message.text })).ciphertext } : null };
+    },
+    projectAvatar: async (avatar, deviceId) => avatar
+      ? { ciphertext: await store.sealForDevice(deviceId, Buffer.from(JSON.stringify({ avatar }))) } : null,
     history: (messages, deviceId) => store.sealHistoryForDevice(messages, deviceId),
   };
   const server = createServer(createChatApi({ pool, registrationLimiter: limiter, sessions, sessionPorts: store, handshake,
@@ -253,6 +268,25 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   assert.equal(await mobile.getByRole('button', { name: /展开侧栏|折叠侧栏/ }).isVisible(), false);
   const pageErrors: string[] = [];
   for (const page of [desktop, mobile]) page.on('pageerror', error => pageErrors.push(error.message));
+  mark('transport secrecy');
+  {
+    // The list is the first place a plaintext preview or avatar could leak; check the raw JSON.
+    const listResponse = await desktop.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/conversations'
+      && response.request().method() === 'GET');
+    await desktop.reload();
+    const listJson = await (await listResponse).text();
+    assert.equal(listJson.includes('data:image'), false, 'conversation list must not carry avatar data URLs');
+    const listed = (JSON.parse(listJson) as { data: { conversations: Array<{ last_message: Record<string, unknown> | null; peer_avatar: unknown }> } }).data.conversations;
+    assert.ok(listed.length > 0);
+    for (const row of listed) {
+      if (row.last_message) {
+        assert.equal('text' in row.last_message, false, 'preview text must be sealed on the wire');
+        assert.equal(typeof row.last_message.ciphertext, 'string');
+      }
+      assert.equal(row.peer_avatar === null || typeof (row.peer_avatar as { ciphertext?: unknown }).ciphertext === 'string', true);
+    }
+    await desktop.getByRole('textbox', { name: '输入消息' }).waitFor();
+  }
   mark('history');
   const historyResponse = mobile.waitForResponse(response => new URL(response.url()).pathname.endsWith('/messages'));
   await mobile.reload();
@@ -366,7 +400,10 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
 
   let resumePreview: () => void = () => undefined;
   const previewGate = new Promise<void>(resolve => { resumePreview = resolve; });
-  await mobile.route('**/api/v1/media/*/preview', async route => { await previewGate; await route.continue(); });
+  let relayedPreviews = 0;
+  await mobile.route('**/api/v1/media/*/preview', async route => { relayedPreviews++; await previewGate; await route.continue(); });
+  await mobile.route(url => url.searchParams.has('X-Amz-Signature') && url.pathname.endsWith('/preview.enc'),
+    async route => { await previewGate; await route.abort(); });
   const desktopList = desktop.getByLabel('消息历史');
   async function assertDesktopActions(text: string, own: boolean) {
     const row = desktopList.locator('[data-seq]').filter({ has: desktop.getByText(text, { exact: true }) });
@@ -442,14 +479,29 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   resumePreview();
   await frame.getByRole('button', { name: '查看大图', exact: true }).waitFor();
   await frame.locator('img').evaluate(image => (image as HTMLImageElement).decode());
+  assert.ok(relayedPreviews > 0, 'preview falls back to ciphertext relay');
   const after = await frame.boundingBox();
   assert.deepEqual([after?.width, after?.height], [before.width, before.height]);
   await frame.getByRole('button', { name: '查看大图', exact: true }).click();
+  let directOriginals = 0;
+  let relayOriginals = 0;
+  const countOriginals = (response: import('playwright').Response) => {
+    const url = new URL(response.url());
+    if (response.request().method() !== 'GET' || response.status() !== 200) return;
+    if (url.origin === endpoint && url.pathname.endsWith('/original.enc')) directOriginals++;
+    if (url.origin === base && url.pathname.endsWith('/original')) relayOriginals++;
+  };
+  mobile.on('response', countOriginals);
   await mobile.getByRole('menuitem', { name: '查看大图' }).click();
   mark('viewer');
   const viewer = mobile.getByRole('dialog', { name: '聊天图片' });
   const full = viewer.getByAltText('聊天图片大图');
   await full.evaluate(image => (image as HTMLImageElement).decode());
+  if (endpoint) {
+    assert.ok(directOriginals > 0, 'full-size image uses the storage GET');
+    assert.equal(relayOriginals, 0, 'successful direct GET must not use relay');
+  }
+  mobile.off('response', countOriginals);
   const size = async () => {
     const box = await full.boundingBox();
     return box ? { width: box.width, height: box.height } : { width: 0, height: 0 };

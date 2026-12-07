@@ -34,6 +34,8 @@ const budgets = {
   registration: { global: 120, source: 12, pair: 5 },
   lookup: { global: 600, source: 60, pair: 20 },
   mediaUpload: { global: 120, source: 24, pair: 12 },
+  mediaDownload: { global: 3000, source: 300, pair: 180 },
+  mediaRelay: { global: 3000, source: 300, pair: 180 },
   adminLogin: { global: 60, source: 10, pair: 5 },
 } as const;
 
@@ -78,6 +80,10 @@ export class AdmissionLimiter {
 
   mediaUpload(remoteAddress: string, accountId: string): Promise<RateLimitDecision> {
     return this.consume('mediaUpload', remoteAddress, accountId);
+  }
+
+  mediaDownload(remoteAddress: string, accountId: string, relay: boolean): Promise<RateLimitDecision> {
+    return this.consume(relay ? 'mediaRelay' : 'mediaDownload', remoteAddress, accountId);
   }
 
   adminLogin(remoteAddress: string, username: string): Promise<RateLimitDecision> {

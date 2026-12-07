@@ -3,6 +3,7 @@ import { api, setAccessToken, type UserProfile } from './api.ts';
 import { sessionStore, conversationsStore, friendsStore } from './stores.ts';
 import { randomUuid } from './platform-crypto.ts';
 import { onOwnerSession, requestOwner } from './session-channel.ts';
+import { openProfile } from './secure-projection.ts';
 
 const deviceStoragePrefix = 'closechat.device.';
 
@@ -77,7 +78,9 @@ export async function signOut(): Promise<void> {
 }
 
 export async function reloadProfile(): Promise<UserProfile> {
-  const profile = await api.profile();
+  const wire = await api.profile();
+  const key = sessionStore.get().device?.authKey;
+  const profile = key ? await openProfile(key, wire) : { ...wire, avatar: null } as UserProfile;
   const current = sessionStore.get();
   sessionStore.set({ ...current, profile });
   return profile;

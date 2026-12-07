@@ -6,6 +6,8 @@
 export type ChatType = 'cloud' | 'secret';
 export type Presence = 'online' | 'offline' | 'unknown';
 
+export interface DeviceCiphertext { ciphertext: string }
+
 export interface MessageReplyHeader {
   reply_to_msg_id: number;
   quote_text: string;
@@ -86,6 +88,16 @@ export function messageSummary(content: MessageContent): string {
 export const PROTOCOL_VERSION = 1;
 export const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
 
+export interface ImageDownloadTicket {
+  media_id: string;
+  variant: 'preview' | 'original';
+  key: string;
+  object_key: string;
+  size: number;
+  sha256: string;
+  direct_url: string | null;
+}
+
 export interface ImageAttachment {
   id: string;
   kind: 'image';
@@ -96,7 +108,7 @@ export interface ImageAttachment {
 }
 
 /** Canonical avatar wire form shared by profiles, friend lists and conversation peers. */
-export type AvatarData = string | null;
+export type AvatarData = DeviceCiphertext | null;
 
 export type ClientFrame =
   | { type: 'auth'; request_id: string; token: string; device_id: string; protocol: number }
@@ -145,7 +157,7 @@ export interface DeliveredMessage {
 /** Latest message preview kept in the conversation list; the server decrypts it for the list only. */
 export interface MessagePreview {
   seq: number;
-  text: string;
+  ciphertext: string;
   at: number;
   sender_account_id: string;
 }
@@ -155,7 +167,7 @@ export interface ConversationState {
   peer_account_id: string;
   peer_username: string;
   peer_nickname: string;
-  peer_avatar: AvatarData;
+  peer_avatar: DeviceCiphertext | null;
   last_seq: number;
   last_message_at: number;
   last_message: MessagePreview | null;
@@ -168,7 +180,7 @@ export interface FriendState {
   account_id: string;
   username: string;
   nickname: string;
-  avatar: AvatarData;
+  avatar: DeviceCiphertext | null;
   presence: Presence;
 }
 
@@ -176,7 +188,7 @@ export interface FriendRequestState {
   account_id: string;
   username: string;
   nickname: string;
-  avatar: AvatarData;
+  avatar: DeviceCiphertext | null;
   requested_at: number;
 }
 

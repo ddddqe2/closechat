@@ -35,6 +35,7 @@ export const EP = {
     uploadInit: (conversationId: string) => API_BASE_PATH + '/media/uploads/' + encodeURIComponent(conversationId) + '/init',
     uploadPart: (mediaId: string, variant: 'preview' | 'original') => API_BASE_PATH + '/media/uploads/' + encodeURIComponent(mediaId) + '/' + variant,
     uploadComplete: (mediaId: string) => API_BASE_PATH + '/media/uploads/' + encodeURIComponent(mediaId) + '/complete',
+    download: (mediaId: string, variant: 'preview' | 'original') => API_BASE_PATH + '/media/' + encodeURIComponent(mediaId) + '/' + variant + '/ticket',
     object: (mediaId: string, variant: 'preview' | 'original') => API_BASE_PATH + '/media/' + encodeURIComponent(mediaId) + '/' + variant,
   },
   conversations: {
