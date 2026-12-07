@@ -220,7 +220,8 @@ export function usePaneResize(value: number, commit: (value: number) => void,
       const decrease = axis === 'x' ? 'ArrowLeft' : 'ArrowDown';
       if (event.key !== increase && event.key !== decrease) return;
       event.preventDefault();
-      commit(clamp(readStart().value + (event.key === increase ? step : -step)));
+      // 键盘步进以已保存的值为基准：拖动才需要读像素，读 DOM 会在提交前拿到旧布局。
+      commit(clamp(value + (event.key === increase ? step : -step)));
     },
   } };
 }
