@@ -82,8 +82,9 @@
   .bubble.mixed { padding:6px; } /* 图文混排时减少整体 padding，图片撑满 */
   .bubble.mixed .text-content { padding:4px 6px; }
 
-  /* 悬浮操作区（时间右侧极简图标） */
+  /* 消息操作区 */
   .meta { display:flex; align-items:center; gap:6px; font-size:11px; color:var(--muted); margin-top:4px; user-select:none; }
+  .bubble-wrap.own .meta { flex-direction:row-reverse; }
   .meta .fail { color:var(--danger); }
   
   .msg-actions { display:flex; align-items:center; gap:2px; opacity:0; pointer-events:none; transition:opacity 0.1s; }

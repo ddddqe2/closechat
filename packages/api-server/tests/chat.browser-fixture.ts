@@ -72,9 +72,12 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
     const claims = sessions.verifyAccess(token);
     return claims && await store.isSessionActive(claims.sessionId, claims.sub, claims.deviceId) ? claims : null;
   };
+  const socketStarts = new Map<string, number>();
   const gateway = new ChatGateway({ store, keys: store, auth: { async resolve(token, deviceId) {
     const claims = await authenticate(token);
-    return claims?.deviceId === deviceId && await store.hasActiveAuthKey(deviceId) ? { accountId: claims.sub } : null;
+    if (claims?.deviceId !== deviceId || !await store.hasActiveAuthKey(deviceId)) return null;
+    socketStarts.set(claims.sub, (socketStarts.get(claims.sub) ?? 0) + 1);
+    return { accountId: claims.sub };
   } } });
   const social: SocialDeps = {
     pool, store, presence: async () => ({}),
@@ -115,7 +118,8 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
     await form.getByRole('button', { name: '登录', exact: true }).click();
   };
   const login = async (user: typeof sender, width: number): Promise<Page> => {
-    const page = await browser.newPage({ viewport: { width, height: 780 }, reducedMotion: 'reduce' });
+    const context = await browser.newContext({ viewport: { width, height: 780 }, reducedMotion: 'reduce' });
+    const page = await context.newPage();
     await submitLogin(page, user.name, password);
     await page.getByRole('button', { name: '稍后再说，先进入聊天' }).click();
     const name = users.find(entry => entry.id !== user.id)!.name;
@@ -129,7 +133,8 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await bad.close();
 
   mark('login');
-  const [desktop, mobile] = await Promise.all([login(sender, 960), login(receiver, 320)]);
+  const [firstDesktop, mobile] = await Promise.all([login(sender, 960), login(receiver, 320)]);
+  let desktop = firstDesktop;
   async function waitForWidth(measure: () => Promise<number | null>, expected: number, label: string): Promise<void> {
     let actual = Number.NaN;
     for (let attempt = 0; attempt < 100; attempt++) {
@@ -148,6 +153,48 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
     }
     throw new Error(label + ': settled at ' + value);
   }
+  mark('shared worker forwards sends and incoming messages to another tab');
+  const sibling = await desktop.context().newPage();
+  const originalConnections = socketStarts.get(sender.id);
+  await sibling.goto(desktop.url());
+  const siblingEditor = sibling.getByRole('textbox', { name: '输入消息' });
+  await siblingEditor.fill('同一连接上的第二个标签');
+  await sibling.getByRole('button', { name: '发送', exact: true }).click();
+  for (const page of [desktop, mobile]) await page.getByLabel('消息历史')
+    .getByText('同一连接上的第二个标签', { exact: true }).waitFor();
+  assert.equal(socketStarts.get(sender.id), originalConnections);
+  await firstDesktop.close();
+  desktop = sibling;
+  const survivor = await desktop.context().newPage();
+  await survivor.goto(desktop.url());
+  await survivor.getByLabel('消息历史').getByText('同一连接上的第二个标签', { exact: true }).waitFor();
+  assert.equal(socketStarts.get(sender.id), originalConnections, 'closing or joining a tab keeps the physical connection');
+  await survivor.close();
+  mark('Web Locks fallback elects a new owner when the first tab closes');
+  const fallback = await browser.newContext({ viewport: { width: 960, height: 780 }, reducedMotion: 'reduce' });
+  try {
+    await fallback.addInitScript(() => { Reflect.deleteProperty(globalThis, 'SharedWorker'); });
+    const beforeFallback = socketStarts.get(sender.id) ?? 0;
+    const leader = await fallback.newPage();
+    await submitLogin(leader, sender.name, password);
+    await leader.getByRole('button', { name: '稍后再说，先进入聊天' }).click();
+    await leader.waitForURL('**/messages');
+    await waitForNumber(async () => socketStarts.get(sender.id) ?? 0, value => value === beforeFallback + 1, 'fallback owner authenticates');
+    const follower = await fallback.newPage();
+    await follower.goto(desktop.url());
+    await follower.getByRole('textbox', { name: '输入消息' }).waitFor();
+    assert.equal(socketStarts.get(sender.id), beforeFallback + 1);
+    await leader.close();
+    await waitForNumber(async () => socketStarts.get(sender.id) ?? 0, value => value === beforeFallback + 2, 'fallback handoff opens exactly one socket');
+    await follower.getByRole('textbox', { name: '输入消息' }).fill('移交后的实时消息');
+    await follower.getByRole('button', { name: '发送', exact: true }).click();
+    await mobile.getByLabel('消息历史').getByText('移交后的实时消息', { exact: true }).waitFor();
+    await follower.getByRole('button', { name: '账户菜单' }).click();
+    await follower.getByRole('menuitem', { name: '退出登录' }).click();
+    await follower.getByRole('dialog', { name: '退出登录' }).getByRole('button', { name: '退出', exact: true }).click();
+    await follower.waitForURL('**/login');
+  } finally { await fallback.close(); }
+
   const paneWidth = async () => (await conversationsPane.boundingBox())?.width ?? null;
   const sidebarWidth = async () => (await sidebar.boundingBox())?.width ?? null;
   const fold = desktop.getByRole('button', { name: '展开侧栏' });
@@ -249,6 +296,44 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
     }
     throw new Error(label + ': viewport stayed empty — ' + JSON.stringify(last));
   }
+  mark('latest history prepend preserves the viewport anchor');
+  const oldest = latestPage!.data.messages[0]!.seq;
+  const newest = latestPage!.data.messages.at(-1)!.seq;
+  await list.locator('[data-seq="' + newest + '"]').waitFor();
+  const olderRequests: string[] = [];
+  let releaseOlder!: () => void;
+  const readyToPrepend = new Promise<void>(resolve => { releaseOlder = resolve; });
+  const olderHistory = (url: URL) => url.pathname === new URL(history).pathname && url.searchParams.has('before_seq');
+  await mobile.route(olderHistory, async route => {
+    olderRequests.push(new URL(route.request().url()).searchParams.get('before_seq')!);
+    await readyToPrepend;
+    await route.continue();
+  });
+  const offsetOf = (seq: number) => list.evaluate((element, sequence) => {
+    const node = element.querySelector('[data-seq="' + sequence + '"]');
+    return node ? node.getBoundingClientRect().top - element.getBoundingClientRect().top : Number.POSITIVE_INFINITY;
+  }, seq);
+  try {
+    const nextPage = mobile.waitForResponse(response => new URL(response.url()).searchParams.get('before_seq') === String(oldest));
+    await list.evaluate(element => { element.scrollTop = 0; });
+    await waitForNumber(async () => olderRequests.length, count => count === 1, 'page two request starts at the top');
+    const originalOffset = await offsetOf(oldest);
+    assert.ok(Number.isFinite(originalOffset));
+    releaseOlder();
+    assert.equal((await nextPage).status(), 200);
+    await list.and(mobile.locator('[aria-busy="false"]')).waitFor();
+    // The virtual edge and date divider can be remeasured after the prepend.
+    const settledOffset = await waitForNumber(() => offsetOf(oldest), offset => Math.abs(offset - originalOffset) <= 24,
+      'page one anchor remains near its original viewport offset ' + originalOffset);
+    await list.evaluate(element => { element.scrollTop -= 120; });
+    await waitForNumber(() => offsetOf(oldest), offset => Math.abs(offset - settledOffset - 120) <= 24,
+      'a small upward scroll enters page two beside the anchor');
+    assert.deepEqual(olderRequests, [String(oldest)]);
+  } finally {
+    releaseOlder();
+    await mobile.unroute(olderHistory);
+  }
+  await mobile.getByRole('button', { name: '回到最新消息' }).click();
   mark('quote jump');
   const quote = list.getByRole('button', { name: /远端引用锚点/ });
   await quote.click();
@@ -283,6 +368,22 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   const previewGate = new Promise<void>(resolve => { resumePreview = resolve; });
   await mobile.route('**/api/v1/media/*/preview', async route => { await previewGate; await route.continue(); });
   const desktopList = desktop.getByLabel('消息历史');
+  async function assertDesktopActions(text: string, own: boolean) {
+    const row = desktopList.locator('[data-seq]').filter({ has: desktop.getByText(text, { exact: true }) });
+    await row.getByText(text, { exact: true }).hover();
+    const menu = row.getByRole('button', { name: '更多消息操作' });
+    await waitForNumber(() => menu.evaluate(button => Number(getComputedStyle(button.parentElement!).opacity)),
+      opacity => opacity === 1, 'desktop actions appear over ' + text);
+    const time = await row.locator('time').boundingBox();
+    const actions = await menu.boundingBox();
+    assert.ok(time && actions && (own ? time.x >= actions.x + actions.width : time.x + time.width <= actions.x),
+      'desktop timestamp order for ' + text + ': ' + JSON.stringify({ time, actions }));
+    await desktop.mouse.move(0, 0);
+    await waitForNumber(() => menu.evaluate(button => Number(getComputedStyle(button.parentElement!).opacity)),
+      opacity => opacity === 0, 'desktop actions hide when leaving ' + text);
+    const idleTime = await row.locator('time').boundingBox();
+    assert.ok(idleTime && Math.abs(idleTime.x - time.x) <= 1, 'hiding the actions does not shift the time');
+  }
   const editor = desktop.getByRole('textbox', { name: '输入消息' });
   const split = desktop.getByRole('separator', { name: '调整发送区域高度' });
   const originalPane = await desktop.locator('[data-chat-composer]').boundingBox();
@@ -381,6 +482,8 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
     assert.ok(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   }
   const own = photoRow(desktop);
+  mark('desktop action order for sent messages');
+  await assertDesktopActions('浏览器图文夹具', true);
   await own.getByText('浏览器图文夹具', { exact: true }).hover();
   await own.getByRole('button', { name: '更多消息操作' }).click();
   await desktop.getByRole('menuitem', { name: '撤回' }).click();
@@ -419,6 +522,8 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await mobileSend.click();
   const mobileMixed = desktop.locator('[data-seq]').filter({ has: desktop.getByText('移动端文字在前', { exact: true }) });
   await mobileMixed.locator('[data-media-preview]').waitFor();
+  mark('desktop action order for received messages');
+  await assertDesktopActions('移动端文字在前', false);
   assert.deepEqual(await mobileMixed.getByText('移动端文字在前').evaluate(text => text.nextElementSibling?.hasAttribute('data-media-preview')), true);
   // Playwright cannot set clipboardData on a synthetic paste event, so build the event in the page.
   mark('desktop paste');
@@ -513,5 +618,26 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   const blocked = desktop.getByRole('dialog');
   await blocked.getByText('请先添加对方为好友').waitFor();
   await blocked.getByRole('button', { name: '知道了' }).click();
+
+  mark('shared session across tabs and logout');
+  const browserContext = desktop.context();
+  const route = desktop.url();
+  const count = socketStarts.get(sender.id);
+  const secondTab = await browserContext.newPage();
+  const thirdTab = await browserContext.newPage();
+  await Promise.all([secondTab.goto(route), thirdTab.goto(route)]);
+  for (const page of [secondTab, thirdTab]) {
+    await page.getByRole('textbox', { name: '输入消息' }).waitFor();
+    await page.getByText('你们已不是好友，历史消息仍然保留。', { exact: true }).waitFor();
+  }
+  assert.equal(socketStarts.get(sender.id), count, 'joining tabs do not authenticate another physical connection');
+  await desktop.close();
+  await thirdTab.reload();
+  await thirdTab.getByRole('textbox', { name: '输入消息' }).waitFor();
+  assert.equal(socketStarts.get(sender.id), count, 'closing the first tab leaves the shared socket alive');
+  await secondTab.getByRole('button', { name: '账户菜单' }).click();
+  await secondTab.getByRole('menuitem', { name: '退出登录' }).click();
+  await secondTab.getByRole('dialog', { name: '退出登录' }).getByRole('button', { name: '退出', exact: true }).click();
+  await Promise.all([secondTab.waitForURL('**/login'), thirdTab.waitForURL('**/login')]);
   assert.deepEqual(pageErrors, [], 'browser runtime errors');
 }

@@ -9,7 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { base64ToBytes, openMessage, type DeviceSession } from '@closechat/shared/client-crypto';
 import type { MessageContent, SendMessageBody, ServerFrame } from '@closechat/shared/protocol';
 import { api, describeError, type HistoryMessage } from '../api.ts';
-import type { ChatSocket } from '../socket.ts';
+import type { sharedChat } from '../session-channel.ts';
 
 export interface TimelineMessage extends MessageContent {
   key: string;
@@ -51,7 +51,7 @@ export function mergeTimeline(previous: TimelineMessage[], rows: TimelineMessage
   });
 }
 
-export function useChatTimeline(conversationId: string, accountId: string, keys: DeviceSession, socket: ChatSocket, lastSeq: number) {
+export function useChatTimeline(conversationId: string, accountId: string, keys: DeviceSession, socket: typeof sharedChat, lastSeq: number) {
   const [windowRows, setRows] = useState<TimelineMessage[]>([]);
   const [pendingRows, setPendingRows] = useState<TimelineMessage[]>([]);
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -189,14 +189,12 @@ export function useChatTimeline(conversationId: string, accountId: string, keys:
   useEffect(() => {
     let disposed = false;
     let receiving = Promise.resolve();
-    const releaseTimeline = socket.claimTimeline(conversationId);
     const unsubscribe = socket.subscribe((frame: ServerFrame) => {
       if (frame.type === 'message.new' || frame.type === 'sync.response') {
         const incoming = (frame.type === 'message.new' ? [frame.message] : frame.messages)
           .filter(message => message.conversation_id === conversationId);
         receiving = receiving.then(async () => {
           if (disposed) return;
-          const accepted: string[] = [];
           for (const message of incoming) {
             try {
               const row = await decode({ seq: message.seq, sender: message.sender_account_id, at: message.created_at,
@@ -206,11 +204,9 @@ export function useChatTimeline(conversationId: string, accountId: string, keys:
               if (row.is_recalled) recalled.current.add(row.seq);
               live.current.set(row.seq, row);
               if (live.current.size > maxLiveBuffer) live.current.delete(live.current.keys().next().value!);
-              accepted.push(message.server_msg_id);
             } catch { if (!disposed) reportProblem('收到了一条无法解密的消息'); }
           }
           flushLive();
-          if (accepted.length) socket.ackSync(accepted);
           const current = bounds.current;
           const hasGap = incoming.some(message => message.seq > current.last);
           if (current.loaded && !current.newer && !active.current && (hasGap || (frame.type === 'sync.response' && current.last < currentLast.current))) {
@@ -255,7 +251,6 @@ export function useChatTimeline(conversationId: string, accountId: string, keys:
     return () => {
       disposed = true;
       unsubscribe();
-      releaseTimeline();
       timers.current.forEach(timer => window.clearTimeout(timer));
       timers.current.clear();
       window.clearTimeout(recallAction.current?.timer);

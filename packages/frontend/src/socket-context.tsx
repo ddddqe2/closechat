@@ -1,19 +1,18 @@
 /*
- * Owns the single WebSocket connection for the authenticated shell and folds its frames
- * into the two list stores. Pages subscribe to the same socket for message-level work.
+ * Projects the shared browser connection into this tab's conversation and friend stores.
  */
-import { createContext, useContext, useEffect, useMemo, useRef, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, type ReactNode } from 'react';
 import type { ServerFrame } from '@closechat/shared/protocol';
-import { base64ToBytes, openMessage, type DeviceSession } from '@closechat/shared/client-crypto';
-import { ChatSocket, socketStore } from './socket.ts';
+import { socketStore } from './socket.ts';
+import { sharedChat } from './session-channel.ts';
 import {
   applyPresence, conversationsStore, friendsStore, removeFriend, setConversations, upsertConversation, upsertFriend,
 } from './stores.ts';
 import { api, type Friend, type FriendRequest } from './api.ts';
 
-const SocketContext = createContext<ChatSocket | null>(null);
+const SocketContext = createContext<typeof sharedChat | null>(null);
 
-export function useSocket(): ChatSocket {
+export function useSocket(): typeof sharedChat {
   const socket = useContext(SocketContext);
   if (!socket) throw new Error('socket context missing');
   return socket;
@@ -27,33 +26,9 @@ function toRequest(entry: FriendRequest): FriendRequest {
   return { account_id: entry.account_id, username: entry.username, nickname: entry.nickname, avatar: entry.avatar, requested_at: entry.requested_at };
 }
 
-export function SocketProvider({ token, deviceId, device, children }: {
-  token: () => string; deviceId: string; device: DeviceSession; children: ReactNode;
-}) {
-  const chats = useMemo(() => new ChatSocket({
-    token, deviceId, keys: device,
-    cursors: () => conversationsStore.get().conversations.map(entry => ({
-      conversation_id: entry.conversation_id, after_seq: entry.last_seq,
-    })),
-    frame: () => undefined,
-    authFailed: () => { socketStore.set({ state: 'closed', attempt: 0, problem: '登录状态已失效，请重新登录', synced: false }); },
-  }), [token, deviceId, device]);
-
-  const wired = useRef(false);
+export function SocketProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
-    if (wired.current) return;
-    wired.current = true;
-    const unsubscribe = chats.subscribe((frame: ServerFrame) => {
-      if (frame.type === 'message.new' || frame.type === 'sync.response') {
-        const offscreen = (frame.type === 'message.new' ? [frame.message] : frame.messages)
-          .filter(message => !chats.hasTimeline(message.conversation_id));
-        if (offscreen.length) void Promise.all(offscreen.map(async message => {
-          try {
-            await openMessage(device.authKey, base64ToBytes(message.ciphertext), 'server-to-client');
-            return message.server_msg_id;
-          } catch { return null; }
-        })).then(ids => chats.ackSync(ids.filter((id): id is string => id !== null)));
-      }
+    const unsubscribe = sharedChat.subscribe((frame: ServerFrame) => {
       if (frame.type === 'sync.response') {
         setConversations(frame.conversations);
         friendsStore.set({ phase: 'ready', friends: frame.friends.map(toFriend), requests: frame.requests.map(toRequest), error: '' });
@@ -82,18 +57,15 @@ export function SocketProvider({ token, deviceId, device, children }: {
         void api.conversations().then(result => setConversations(result.conversations)).catch(() => undefined);
       }
     });
-    chats.start();
-    const reconnect = () => { if (socketStore.get().state !== 'ready') chats.reconnectNow(); };
+    const reconnect = () => { if (socketStore.get().state !== 'ready') sharedChat.reconnectNow(); };
     window.addEventListener('online', reconnect);
     return () => {
       unsubscribe();
       window.removeEventListener('online', reconnect);
-      chats.stop();
-      wired.current = false;
     };
-  }, [chats, device]);
+  }, []);
 
-  return <SocketContext.Provider value={chats}>{children}</SocketContext.Provider>;
+  return <SocketContext.Provider value={sharedChat}>{children}</SocketContext.Provider>;
 }
 
 function removeRequest(accountId: string): void {

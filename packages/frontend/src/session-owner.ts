@@ -1,0 +1,201 @@
+/* Owns one browser session's handshake, token rotation and physical chat connection. */
+import { base64ToBytes, openMessage, performHandshake, type DeviceSession } from '@closechat/shared/client-crypto';
+import type { SendMessageBody, ServerFrame } from '@closechat/shared/protocol';
+import { ApiError, api, currentAccessToken, setAccessToken, type SessionIdentity, type UserProfile } from './api.ts';
+import { evaluateFingerprint } from './platform-crypto.ts';
+import { ChatSocket, type SocketStatus } from './socket.ts';
+
+export interface BrowserSession { identity: SessionIdentity; device: DeviceSession; profile: UserProfile; fingerprint: string }
+export type OwnerRequest = { id: string } & (
+  | { type: 'boot'; fingerprint: string | null }
+  | { type: 'login'; fingerprint: string | null; username: string; password: string; deviceId: string }
+  | { type: 'logout' | 'reconnect' }
+  | { type: 'send'; conversationId: string; command: SendMessageBody; clientMsgId: string }
+  | { type: 'recall'; conversationId: string; seq: number }
+  | { type: 'read'; conversationId: string; seq: number }
+);
+export type OwnerEvent =
+  | { type: 'session'; session: BrowserSession | null; problem?: string }
+  | { type: 'status'; status: SocketStatus }
+  | { type: 'token'; token: string }
+  | { type: 'frame'; frame: ServerFrame }
+  | { type: 'result'; id: string; error?: { message: string; code?: string; status?: number; fields?: Record<string, string> } };
+
+type Send = (event: OwnerEvent) => void;
+const retryMs = 20_000;
+const refreshMs = 10 * 60_000;
+
+export function createSessionOwner() {
+  const clients = new Set<Send>();
+  let session: BrowserSession | null = null;
+  let socket: ChatSocket | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let serial = Promise.resolve();
+  let disposed = false;
+  let delivery = Promise.resolve();
+  let bootstrap: Extract<ServerFrame, { type: 'sync.response' }> | undefined;
+  const broadcast: Send = event => { for (const send of clients) send(event); };
+  let status: SocketStatus = { state: 'idle', attempt: 0, problem: '', synced: false };
+
+  function remember(frame: ServerFrame) {
+    if (frame.type === 'sync.response') {
+      bootstrap = structuredClone({ ...frame, messages: [] });
+      return;
+    }
+    if (!bootstrap) return;
+    switch (frame.type) {
+      case 'conversation.update':
+        bootstrap.conversations = [...bootstrap.conversations.filter(item => item.conversation_id !== frame.conversation.conversation_id), frame.conversation];
+        break;
+      case 'presence.update': bootstrap.presence[frame.account_id] = frame.status; break;
+      case 'friend.request':
+        bootstrap.requests = [...bootstrap.requests.filter(item => item.account_id !== frame.request.account_id), frame.request];
+        break;
+      case 'friend.accepted':
+        bootstrap.friends = [...bootstrap.friends.filter(item => item.account_id !== frame.friend.account_id), frame.friend];
+        bootstrap.requests = bootstrap.requests.filter(item => item.account_id !== frame.friend.account_id);
+        break;
+      case 'friend.removed':
+      case 'friend.rejected':
+        delete bootstrap.presence[frame.account_id];
+        bootstrap.friends = bootstrap.friends.filter(item => item.account_id !== frame.account_id);
+        bootstrap.requests = bootstrap.requests.filter(item => item.account_id !== frame.account_id);
+        bootstrap.conversations = bootstrap.conversations.map(item => item.peer_account_id === frame.account_id ? { ...item, is_friend: false } : item);
+        break;
+    }
+  }
+
+  function stopSocket() {
+    clearTimeout(timer);
+    const previous = socket;
+    socket = undefined;
+    previous?.stop();
+    bootstrap = undefined;
+  }
+
+  function clear(problem?: string) {
+    stopSocket();
+    session?.device.authKey.fill(0);
+    session = null;
+    setAccessToken('');
+    broadcast({ type: 'session', session: null, ...(problem ? { problem } : {}) });
+  }
+
+  function scheduleRefresh(delay: number) {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      serial = serial.then(async () => {
+        if (!session || disposed) return;
+        try {
+          const identity = await api.refresh();
+          if (disposed || !session) return;
+          if (identity.session_id !== session.identity.session_id || identity.device_id !== session.identity.device_id) {
+            clear('登录状态已失效，请重新登录');
+            return;
+          }
+          session.identity = identity;
+          broadcast({ type: 'token', token: identity.access_token });
+          scheduleRefresh(refreshMs);
+        } catch (error) {
+          if (disposed) return;
+          if (error instanceof ApiError && (error.status === 400 || error.status === 401)) clear('登录状态已过期，请重新登录');
+          else scheduleRefresh(retryMs);
+        }
+      });
+    }, delay);
+  }
+
+  async function enter(identity: SessionIdentity, fingerprint: string | null) {
+    const material = await api.handshakeFingerprint();
+    if (disposed) return;
+    if (evaluateFingerprint(fingerprint, material.fingerprint) === 'changed') {
+      throw new Error('服务器公钥指纹已变化。确认服务端密钥后，请在设置中清除旧指纹');
+    }
+    const device = await performHandshake(material.public_key, material.fingerprint, api.handshakeTransport);
+    const profile = await api.profile();
+    if (disposed) { device.authKey.fill(0); return; }
+    session = { identity, device, profile, fingerprint: material.fingerprint.toLowerCase() };
+    const connection = new ChatSocket({ token: currentAccessToken, deviceId: identity.device_id, keys: device,
+      cursors: () => bootstrap?.conversations.slice(0, 200).map(item => ({ conversation_id: item.conversation_id, after_seq: item.last_seq })) ?? [],
+      status(next) { status = next; broadcast({ type: 'status', status }); },
+      frame(frame) {
+        if (socket !== connection) return;
+        remember(frame);
+        broadcast({ type: 'frame', frame });
+        if (frame.type !== 'message.new' && frame.type !== 'sync.response') return;
+        const messages = frame.type === 'message.new' ? [frame.message] : frame.messages;
+        delivery = delivery.then(async () => {
+          if (socket !== connection) return;
+          const ids = await Promise.all(messages.map(async message => {
+            try {
+              await openMessage(device.authKey, base64ToBytes(message.ciphertext), 'server-to-client');
+              return message.server_msg_id;
+            } catch { return null; }
+          }));
+          if (socket === connection) connection.ackSync(ids.filter(id => id !== null));
+        });
+      },
+      authFailed() { if (socket === connection) clear('登录状态已失效，请重新登录'); },
+    });
+    socket = connection;
+    broadcast({ type: 'session', session });
+    connection.start();
+    scheduleRefresh(refreshMs);
+  }
+
+  function receive(message: OwnerRequest, reply: Send) {
+    async function run() {
+      if (disposed) return;
+      try {
+        switch (message.type) {
+          case 'boot':
+            if (!session) {
+              try { await enter(await api.refresh(), message.fingerprint); }
+              catch (error) {
+                clear(error instanceof ApiError && error.status === 401 ? undefined : error instanceof Error ? error.message : undefined);
+              }
+            } else {
+              if (evaluateFingerprint(message.fingerprint, session.fingerprint) === 'changed') throw new Error('服务器公钥指纹已变化');
+              reply({ type: 'session', session });
+              reply({ type: 'status', status });
+              if (bootstrap) reply({ type: 'frame', frame: bootstrap });
+            }
+            break;
+          case 'login': {
+            const identity = await api.login(message.username, message.password, message.deviceId);
+            clear();
+            setAccessToken(identity.access_token);
+            try { await enter(identity, message.fingerprint); }
+            catch (error) { clear(); throw error; }
+            break;
+          }
+          case 'logout': try { await api.logout(); } finally { clear(); } break;
+          case 'reconnect': socket?.reconnectNow(); break;
+          case 'read': socket?.markRead(message.conversationId, message.seq); break;
+          case 'send':
+            if (!socket) throw new Error('连接尚未就绪，请重试');
+            socket.sendMessage(message.conversationId, message.command, message.clientMsgId);
+            break;
+          case 'recall':
+            if (!socket) throw new Error('连接尚未就绪，请重试');
+            socket.recall(message.conversationId, message.seq, message.id);
+            break;
+        }
+        reply({ type: 'result', id: message.id });
+      } catch (error) {
+        const messageText = error instanceof Error ? error.message : '操作失败';
+        reply({ type: 'result', id: message.id, error: { message: messageText,
+          ...(error instanceof ApiError ? { status: error.status, code: error.code, fields: error.fields } : {}) } });
+      }
+    }
+    if (message.type === 'boot' || message.type === 'login' || message.type === 'logout') serial = serial.then(run);
+    else void run();
+  }
+
+  return {
+    add(send: Send) { clients.add(send); },
+    remove(send: Send) { clients.delete(send); },
+    receive,
+    dispose() { disposed = true; clients.clear(); clear(); },
+  };
+}

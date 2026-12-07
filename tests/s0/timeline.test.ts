@@ -4,7 +4,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildDisplayRows, layoutRows, rowSequence, visibleRows } from '../../packages/frontend/src/pages/timeline-rows.ts';
+import { buildDisplayRows, layoutRows, preserveTimelineOffset, rowSequence, visibleRows, type DisplayRow } from '../../packages/frontend/src/pages/timeline-rows.ts';
 import { mergeTimeline, type TimelineMessage } from '../../packages/frontend/src/pages/chat-timeline.ts';
 
 const DAY = 86_400_000;
@@ -92,4 +92,19 @@ test('3650 rows mount only the viewport slice and keep the spacers total in step
   assert.equal(first.start, 0);
   assert.equal(first.top, 0);
   assert.equal(rowSequence(rows[1]!), 1);
+});
+
+test('prepending history preserves the previous message below the loading control and date label', () => {
+  const edge: DisplayRow = { kind: 'edge', edge: 'older', key: 'edge:older', at: 0, day: 0 };
+  const previousRows = [edge, ...buildDisplayRows([message(3), message(4)])];
+  const rows = [edge, ...buildDisplayRows([message(1), message(2), message(3), message(4)])];
+  const previous = { rows: previousRows, layout: layoutRows(previousRows, new Map()) };
+  const layout = layoutRows(rows, new Map());
+  const oldAnchor = previousRows.findIndex(row => rowSequence(row) === 3);
+  const newAnchor = rows.findIndex(row => rowSequence(row) === 3);
+  for (const top of [0, previous.layout.offsets[1]!, previous.layout.offsets[oldAnchor]! + 5]) {
+    const restored = preserveTimelineOffset(previous, rows, layout, top);
+    assert.ok(restored > top);
+    assert.equal(layout.offsets[newAnchor]! - restored, previous.layout.offsets[oldAnchor]! - top);
+  }
 });

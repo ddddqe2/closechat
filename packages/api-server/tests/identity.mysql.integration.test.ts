@@ -80,12 +80,13 @@ test('schema source is replayable and supports registration transactions', { ski
     await apply();
     assert.match(await apply(), /applied=0 /);
     const business = pools[0]!;
-    const digest = createHash('sha256').update('schema-fixture-code').digest();
+    const code = 'schema-' + randomUUID();
+    const digest = createHash('sha256').update(code).digest();
     await business.execute('INSERT INTO invitations (invitation_id, code_digest, max_uses, used_count, expires_at, revoked_at, created_by) VALUES (UUID_TO_BIN(?), ?, 1, 0, NULL, NULL, UUID_TO_BIN(?))', [randomUUID(), digest, randomUUID()]);
     assert.match(await apply(), /applied=0 /);
     const suffix = randomUUID().slice(0, 8);
     const results = await Promise.all(['first-' + suffix, 'second-' + suffix].map(username => registerAccount(business, {
-      username, password: 'correct horse battery staple', confirmation: 'correct horse battery staple', invitationCode: 'schema-fixture-code',
+      username, password: 'correct horse battery staple', confirmation: 'correct horse battery staple', invitationCode: code,
     })));
     assert.equal(results.filter(result => result.ok).length, 1);
     assert.equal(results.filter(result => !result.ok && result.code === 'invalid_invitation').length, 1);
@@ -101,11 +102,12 @@ test('schema source is replayable and supports registration transactions', { ski
     await once(server, 'listening');
     const address = server.address();
     assert.ok(address && typeof address === 'object');
-    await business.execute('INSERT INTO invitations (invitation_id, code_digest, max_uses, created_by) VALUES (UUID_TO_BIN(?), ?, 1, UUID_TO_BIN(?))', [randomUUID(), createHash('sha256').update('http-schema-code').digest(), randomUUID()]);
+    const httpCode = 'http-' + randomUUID();
+    await business.execute('INSERT INTO invitations (invitation_id, code_digest, max_uses, created_by) VALUES (UUID_TO_BIN(?), ?, 1, UUID_TO_BIN(?))', [randomUUID(), createHash('sha256').update(httpCode).digest(), randomUUID()]);
     const send = async () => {
       const response = await fetch('http://127.0.0.1:' + address.port + EP.auth.register, {
         method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(5000),
-        body: JSON.stringify({ username: 'http-' + suffix, password: 'correct horse battery staple', confirmation: 'correct horse battery staple', invitationCode: 'http-schema-code' }),
+        body: JSON.stringify({ username: 'http-' + suffix, password: 'correct horse battery staple', confirmation: 'correct horse battery staple', invitationCode: httpCode }),
       });
       await response.arrayBuffer();
       return response;

@@ -21,7 +21,7 @@ import { AvatarView, EmptyState, ErrorState, LoadingState } from '../ui.tsx';
 import { formatClock, formatDayDivider, normalizeMessageEnding } from '../format.ts';
 import type { ChatTimeline, TimelineMessage } from './chat-timeline.ts';
 import { ImageFrame, ImageViewer } from './chat-images.tsx';
-import { buildDisplayRows, layoutRows, rowSequence, visibleRows, type DisplayRow } from './timeline-rows.ts';
+import { buildDisplayRows, layoutRows, preserveTimelineOffset, rowSequence, visibleRows, type DisplayRow } from './timeline-rows.ts';
 
 const useStyles = makeStyles({
   scroller: {
@@ -49,6 +49,7 @@ const useStyles = makeStyles({
   },
   bubbleOwn: { backgroundColor: tokens.colorBrandBackground2, color: tokens.colorNeutralForeground1 },
   bubbleMeta: { fontSize: tokens.fontSizeBase100, color: tokens.colorNeutralForeground3, marginTop: '2px', display: 'flex', gap: '6px', alignItems: 'center' },
+  bubbleMetaOwn: { flexDirection: 'row-reverse' },
   retry: { fontSize: tokens.fontSizeBase100, color: tokens.colorPaletteRedForeground1, cursor: 'pointer', background: 'none', border: 'none', padding: 0, textDecoration: 'underline' },
   messageActions: {
     display: 'inline-flex', alignItems: 'center',
@@ -150,8 +151,8 @@ const MessageRow = memo(function MessageRow(props: MessageRowProps) {
             {message.text.slice(images.at(-1)?.offset ?? 0)}
           </span> : null}
         </div>
-        <div className={styles.bubbleMeta}>
-          <span>{formatClock(message.at)}</span>
+        <div className={mergeClasses(styles.bubbleMeta, own && styles.bubbleMetaOwn)}>
+          <time>{formatClock(message.at)}</time>
           {message.status === 'sending' ? <span>发送中</span> : null}
           {message.status === 'failed' ? <button type="button" className={styles.retry} disabled={!props.canReply}
             onClick={() => props.onRetry(message)}>发送失败，点击重试</button> : null}
@@ -254,10 +255,7 @@ export const MessageListView = forwardRef<MessageListHandle, MessageListViewProp
   } else if (timeline.following && !timeline.hasNewer) {
     top = layout.total - viewport.height;
   } else if (previous && previous.layout !== layout) {
-    const first = visibleRows(previous.layout, top, 1, 0).start;
-    const key = previous.rows[first]?.key;
-    const index = key === undefined ? -1 : rows.findIndex(row => row.key === key);
-    if (index >= 0) top += layout.offsets[index]! - previous.layout.offsets[first]!;
+    top = preserveTimelineOffset(previous, rows, layout, top);
   }
   top = Math.max(0, Math.min(top, layout.total - viewport.height));
   const slice = visibleRows(layout, top, viewport.height);

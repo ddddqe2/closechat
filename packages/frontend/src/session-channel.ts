@@ -1,0 +1,110 @@
+/* Connects a tab to the origin's session owner and exposes the chat transport to React. */
+import type { SendMessageBody, ServerFrame } from '@closechat/shared/protocol';
+import { ApiError } from './api.ts';
+import { randomUuid } from './platform-crypto.ts';
+import type { OwnerEvent, OwnerRequest } from './session-owner.ts';
+import { socketStore } from './socket.ts';
+
+type RequestBody = OwnerRequest extends infer R ? R extends OwnerRequest ? Omit<R, 'id'> : never : never;
+type Receive = (event: OwnerEvent) => void;
+const waitMs = 25_000;
+
+interface OwnerPort { send(message: OwnerRequest): void }
+let port: Promise<OwnerPort> | undefined;
+const replies = new Map<string, (event: Extract<OwnerEvent, { type: 'result' }>) => void>();
+const sessionEvents = new Set<Receive>();
+const frames = new Set<(frame: ServerFrame) => void>();
+let snapshot: Extract<ServerFrame, { type: 'sync.response' }> | undefined;
+let bootRequest: Extract<RequestBody, { type: 'boot' }> | undefined;
+
+function receive(event: OwnerEvent) {
+  if (event.type === 'result') { replies.get(event.id)?.(event); return; }
+  if (event.type === 'status') { socketStore.set(event.status); return; }
+  if (event.type === 'frame') {
+    if (event.frame.type === 'sync.response') snapshot = { ...event.frame, messages: [] };
+    for (const listener of frames) listener(event.frame);
+    return;
+  }
+  if (event.type === 'session' && !event.session) snapshot = undefined;
+  for (const listener of sessionEvents) listener(event);
+}
+
+function openPort(): Promise<OwnerPort> {
+  if (typeof SharedWorker === 'function') {
+    try {
+      const worker = new SharedWorker(new URL('./session-worker.ts', import.meta.url), { type: 'module', name: 'closechat-session' });
+      worker.port.onmessage = ({ data }: MessageEvent<OwnerEvent>) => receive(data);
+      worker.addEventListener('error', () => {
+        receive({ type: 'status', status: { state: 'closed', attempt: 0, problem: '会话进程启动失败', synced: false } });
+        receive({ type: 'session', session: null, problem: '会话进程启动失败，请刷新页面' });
+        for (const id of replies.keys()) receive({ type: 'result', id, error: { message: '会话进程启动失败，请刷新页面' } });
+        port = undefined;
+      });
+      return Promise.resolve({ send: message => worker.port.postMessage(message) });
+    } catch { /* A browser policy can disable SharedWorker while leaving Web Locks available. */ }
+  }
+  if (!navigator.locks || typeof BroadcastChannel !== 'function') {
+    return Promise.reject(new Error('此浏览器无法共享聊天连接，请使用支持 SharedWorker 或 Web Locks 的浏览器'));
+  }
+  return import('./session-election.ts').then(({ openElectedPort }) => openElectedPort(receive, () => {
+    socketStore.set({ state: 'connecting', attempt: 0, problem: '', synced: false });
+    snapshot = undefined;
+    return bootRequest;
+  }));
+}
+
+export function onOwnerSession(listener: Receive) { sessionEvents.add(listener); }
+
+export async function requestOwner(body: RequestBody, id = randomUuid()): Promise<void> {
+  if (body.type === 'boot') bootRequest = body;
+  port ??= openPort();
+  const transport = await port;
+  return new Promise<void>((resolve, reject) => {
+    const timeout = window.setTimeout(() => {
+      replies.delete(id);
+      reject(new Error('会话操作超时，请重试'));
+    }, waitMs);
+    replies.set(id, event => {
+      window.clearTimeout(timeout);
+      replies.delete(id);
+      const error = event.error;
+      if (!error) resolve();
+      else if (error.status !== undefined && error.code) reject(new ApiError(error.code, error.status, error.message, error.fields));
+      else reject(new Error(error.message));
+    });
+    try { transport.send({ ...body, id }); }
+    catch (error) {
+      window.clearTimeout(timeout);
+      replies.delete(id);
+      reject(error);
+    }
+  });
+}
+
+function sendAction(request: Extract<RequestBody, { type: 'send' | 'recall' }>, id: string) {
+  const status = socketStore.get();
+  if (status.state !== 'ready' || !status.synced) throw new Error('连接尚未就绪，请重试');
+  void requestOwner(request, id).catch(() => receive({ type: 'frame', frame: {
+    type: 'error', request_id: id, code: 'internal', message: '消息加密或发送失败',
+  } }));
+}
+
+export const sharedChat = {
+  get hasSynced(): boolean { return socketStore.get().synced; },
+  subscribe(listener: (frame: ServerFrame) => void) {
+    frames.add(listener);
+    if (snapshot) listener(snapshot);
+    return () => { frames.delete(listener); };
+  },
+  reconnectNow() { void requestOwner({ type: 'reconnect' }).catch(() => undefined); },
+  markRead(conversationId: string, seq: number) { void requestOwner({ type: 'read', conversationId, seq }).catch(() => undefined); },
+  sendMessage(conversationId: string, command: SendMessageBody, clientMsgId = randomUuid()): string {
+    sendAction({ type: 'send', conversationId, command, clientMsgId }, clientMsgId);
+    return clientMsgId;
+  },
+  recall(conversationId: string, seq: number): string {
+    const id = randomUuid();
+    sendAction({ type: 'recall', conversationId, seq }, id);
+    return id;
+  },
+};

@@ -5,9 +5,8 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Spinner, Text, makeStyles, tokens } from '@fluentui/react-components';
-import { currentAccessToken } from './api.ts';
 import { sessionStore, useStore, conversationsStore, friendsStore, totalUnread } from './stores.ts';
-import { bootSession, signOut, startTokenRefresh } from './session.ts';
+import { bootSession, signOut } from './session.ts';
 import { SocketProvider } from './socket-context.tsx';
 import { AppShell, ConfirmDialog, type Section } from './ui.tsx';
 import { PageTransition, RouteProgress } from './motion.tsx';
@@ -63,13 +62,6 @@ export function App() {
     else toast.error('连接失败', session.problem);
   }, [session.problem, toast]);
 
-  useEffect(() => {
-    if (session.phase !== 'authenticated') return;
-    return startTokenRefresh(() => {
-      sessionStore.set({ identity: null, device: null, profile: null, phase: 'unauthenticated', problem: '登录状态已过期，请重新登录' });
-    });
-  }, [session.phase]);
-
   const username = profileUsername(path);
   const authRoute = /^\/(login|register)(?:\/?(?:\?|$))/.test(path);
   const requiresAuth = !authRoute && !username;
@@ -91,10 +83,11 @@ export function App() {
 
   const leave = useCallback(async () => {
     setSignOutBusy(true);
-    await signOut();
-    setSignOutBusy(false);
-    setSignOutOpen(false);
-    navigate('/login', { replace: true });
+    try { await signOut(); } finally {
+      setSignOutBusy(false);
+      setSignOutOpen(false);
+      navigate('/login', { replace: true });
+    }
   }, []);
 
   const authPath = path.startsWith('/register') ? 'register' : 'login';
@@ -126,7 +119,7 @@ export function App() {
         : conversationMatch ? <MessagesPage conversationId={conversationMatch.id!} /> : <MessagesPage />;
 
     return (
-      <SocketProvider token={currentAccessToken} deviceId={session.identity.device_id} device={session.device!}>
+      <SocketProvider>
         <AppShell
           section={section}
           unread={totalUnread(conversations.conversations)}

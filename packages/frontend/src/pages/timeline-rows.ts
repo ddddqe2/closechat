@@ -104,6 +104,18 @@ const lastOffsetAtOrAbove = (offsets: readonly number[], value: number): number 
   return found;
 };
 
+export function preserveTimelineOffset(
+  previous: { rows: readonly DisplayRow[]; layout: RowLayout },
+  rows: readonly DisplayRow[], layout: RowLayout, top: number,
+): number {
+  const first = lastOffsetAtOrAbove(previous.layout.offsets, top);
+  // The loading control and date labels can move to the newly prepended page.
+  const anchor = previous.rows.findIndex((row, index) => index >= first && rowSequence(row) !== undefined);
+  if (anchor < 0) return top;
+  const index = rows.findIndex(row => row.key === previous.rows[anchor]!.key);
+  return index < 0 ? top : top + layout.offsets[index]! - previous.layout.offsets[anchor]!;
+}
+
 export interface VisibleRows { start: number; end: number; top: number; bottom: number }
 
 /**

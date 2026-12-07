@@ -28,6 +28,7 @@ export interface ChatSocketOptions {
   cursors(): Array<{ conversation_id: string; after_seq: number }>;
   frame(frame: ServerFrame): void;
   authFailed(): void;
+  status(status: SocketStatus): void;
 }
 
 interface WireContext { salt: bigint; sessionId: bigint; seqNo: number; lastMsgId: bigint }
@@ -39,23 +40,6 @@ const maxBackoffMs = 15_000;
 export class ChatSocket {
   private readonly options: ChatSocketOptions;
 
-  private readonly listeners = new Set<(frame: ServerFrame) => void>();
-  private readonly timelineSubscriptions = new Set<string>();
-
-  claimTimeline(conversationId: string): () => void {
-    this.timelineSubscriptions.add(conversationId);
-    return () => { this.timelineSubscriptions.delete(conversationId); };
-  }
-
-  hasTimeline(conversationId: string): boolean {
-    return this.timelineSubscriptions.has(conversationId);
-  }
-
-  subscribe(listener: (frame: ServerFrame) => void): () => void {
-    this.listeners.add(listener);
-    return () => { this.listeners.delete(listener); };
-  }
-
   private socket: WebSocket | null = null;
 
   private wire: WireContext | null = null;
@@ -64,11 +48,11 @@ export class ChatSocket {
 
   private intentional = false;
 
-  private heartbeat: number | null = null;
+  private heartbeat: ReturnType<typeof setInterval> | null = null;
 
   private lastPong = 0;
 
-  private retryTimer: number | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
 
   private synced = false;
 
@@ -90,12 +74,14 @@ export class ChatSocket {
     this.socket?.close();
     this.socket = null;
     this.wire = null;
-    socketStore.set({ state: 'closed', attempt: 0, problem: '', synced: false });
+    this.synced = false;
+    this.options.status({ state: 'closed', attempt: 0, problem: '', synced: false });
   }
 
   /** Used by the "已断开，点击重连" action; skips the remaining backoff. */
   reconnectNow(): void {
     if (this.socket) return;
+    this.clearTimers();
     this.intentional = false;
     this.attempt = 0;
     this.connect();
@@ -111,8 +97,7 @@ export class ChatSocket {
     return clientMsgId;
   }
 
-  recall(conversationId: string, seq: number): string {
-    const id = randomUuid();
+  recall(conversationId: string, seq: number, id = randomUuid()): string {
     this.sendSealed(id, { action: 'recall', conversation_id: conversationId, seq }, ciphertext => ({
       type: 'message.recall', request_id: id, conversation_id: conversationId, seq, ciphertext,
     }));
@@ -153,11 +138,11 @@ export class ChatSocket {
   }
 
   private setState(state: SocketState, problem = ''): void {
-    const synced = state === 'ready' ? socketStore.get().synced : false;
-    socketStore.set({ state, attempt: this.attempt, problem, synced });
+    this.options.status({ state, attempt: this.attempt, problem, synced: state === 'ready' && this.synced });
   }
 
   private connect(): void {
+    this.synced = false;
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
     const path = (import.meta.env.VITE_CLOSECHAT_WS_PATH as string | undefined) ?? '/ws';
     this.attempt += 1;
@@ -167,6 +152,7 @@ export class ChatSocket {
     catch { this.scheduleReconnect('无法建立连接'); return; }
     this.socket = socket;
     socket.onopen = () => {
+      if (this.socket !== socket) return;
       this.setState('authenticating');
       socket.send(JSON.stringify({
         type: 'auth', request_id: 'auth-' + randomUuid(),
@@ -174,16 +160,21 @@ export class ChatSocket {
       }));
     };
     socket.onmessage = (event) => {
+      if (this.socket !== socket) return;
       let frame: ServerFrame;
       try { frame = JSON.parse(String(event.data)) as ServerFrame; } catch { return; }
       this.handle(frame);
     };
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       if (this.socket !== socket) return;
       this.socket = null;
       this.wire = null;
+      this.synced = false;
       this.clearTimers();
-      if (this.intentional) { this.setState('closed'); return; }
+      if (this.intentional || event.code === 4402) {
+        this.setState('closed', event.code === 4402 ? '当前设备已由其他页面接管' : '');
+        return;
+      }
       this.scheduleReconnect('连接已断开');
     };
     socket.onerror = () => { /* onclose carries the retry decision. */ };
@@ -204,7 +195,8 @@ export class ChatSocket {
     }
     if (frame.type === 'sync.response') {
       this.synced = true;
-      socketStore.set({ state: 'ready', attempt: this.attempt, problem: '', synced: true });
+      this.attempt = 1;
+      this.setState('ready');
     }
     if (frame.type === 'error' && frame.code === 'auth_failed') {
       this.intentional = true;
@@ -213,13 +205,12 @@ export class ChatSocket {
       return;
     }
     if (frame.type === 'pong') { this.lastPong = Date.now(); return; }
-    for (const listener of this.listeners) listener(frame);
     this.options.frame(frame);
   }
 
   private startHeartbeat(): void {
     this.clearTimers();
-    this.heartbeat = window.setInterval(() => {
+    this.heartbeat = globalThis.setInterval(() => {
       if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return;
       if (Date.now() - this.lastPong > staleMs) { this.socket.close(); return; }
       this.emit({ type: 'ping', nonce: String(Date.now()) });
@@ -227,15 +218,15 @@ export class ChatSocket {
   }
 
   private clearTimers(): void {
-    if (this.heartbeat !== null) { window.clearInterval(this.heartbeat); this.heartbeat = null; }
-    if (this.retryTimer !== null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
+    if (this.heartbeat !== null) { globalThis.clearInterval(this.heartbeat); this.heartbeat = null; }
+    if (this.retryTimer !== null) { globalThis.clearTimeout(this.retryTimer); this.retryTimer = null; }
   }
 
   private scheduleReconnect(problem: string): void {
     this.setState('reconnecting', problem);
     const base = Math.min(800 * 2 ** Math.min(this.attempt - 1, 4), maxBackoffMs);
     const delay = Math.round(base * (0.75 + Math.random() * 0.5));
-    this.retryTimer = window.setTimeout(() => {
+    this.retryTimer = globalThis.setTimeout(() => {
       this.retryTimer = null;
       if (navigator.onLine === false) { this.scheduleReconnect('网络离线'); return; }
       this.connect();
