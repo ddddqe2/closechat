@@ -28,6 +28,8 @@ const useStyles = makeStyles({
     // 滚动条常驻占位：宽度变化会让文字重新换行，行高跟着抖动，测出的高度就失去意义。
     scrollbarGutter: 'stable', flexGrow: 1, overflowY: 'auto', minHeight: 0, padding: '0 16px',
     overflowAnchor: 'none', position: 'relative',
+    // 纵向手势交给浏览器原生处理，避免页面回弹与横向手势争抢。
+    touchAction: 'pan-y', overscrollBehaviorY: 'contain',
   },
   measuredRow: { display: 'flex', flexDirection: 'column', paddingBottom: '8px' },
   spacer: { flexShrink: 0 },
@@ -234,6 +236,8 @@ export const MessageListView = forwardRef<MessageListHandle, MessageListViewProp
   const focusedTarget = useRef<number>();
   const measuredWidth = useRef(0);
   const lastScrollTop = useRef(0);
+  const topRef = useRef(0);
+  const frame = useRef(0);
   const glowTimer = useRef(0);
   const timelineRef = useRef(timeline);
   timelineRef.current = timeline;
@@ -258,6 +262,8 @@ export const MessageListView = forwardRef<MessageListHandle, MessageListViewProp
     top = preserveTimelineOffset(previous, rows, layout, top);
   }
   top = Math.max(0, Math.min(top, layout.total - viewport.height));
+  // 渲染时把目标位置放进 ref，写入只在行/布局变化时发生；滚动本身不触发回写。
+  topRef.current = top;
   const slice = visibleRows(layout, top, viewport.height);
   const visible = rows.slice(slice.start, slice.end);
 
@@ -285,22 +291,30 @@ export const MessageListView = forwardRef<MessageListHandle, MessageListViewProp
   function scrolled(): void {
     const element = container.current;
     if (!element) return;
-    readViewport(element);
     const movement = element.scrollTop - lastScrollTop.current;
     lastScrollTop.current = element.scrollTop;
     if (movement !== 0) timeline.scroll(element, movement);
+    // 触控惯性期间每帧都 setState 会让 React 反复重渲染；合并到下一帧提交一次。
+    if (frame.current) return;
+    frame.current = requestAnimationFrame(() => {
+      frame.current = 0;
+      const node = container.current;
+      if (node) readViewport(node);
+    });
   }
 
   useLayoutEffect(() => {
     const element = container.current;
     if (!element) return;
     committed.current = { rows, layout };
-    if (Math.abs(element.scrollTop - top) > 1) {
-      element.scrollTop = top;
+    // 只有行集合或行高变化才校正位置。滑动过程中读到的 top 会滞后一帧，
+    // 若拿它回写 scrollTop，iOS 的惯性会被逐帧拉回，表现为“滑不动”。
+    if (Math.abs(element.scrollTop - topRef.current) > 1) {
+      element.scrollTop = topRef.current;
     }
     lastScrollTop.current = element.scrollTop;
     readViewport(element);
-  }, [layout, readViewport, rows, top]);
+  }, [layout, readViewport, rows]);
 
   useLayoutEffect(() => {
     const element = container.current;

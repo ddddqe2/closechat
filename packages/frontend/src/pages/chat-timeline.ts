@@ -309,7 +309,18 @@ export function useChatTimeline(conversationId: string, accountId: string, keys:
 
   // 稳定的数组身份：列表的投影与行布局以它做记忆化，不能每帧都换新数组。
   const messages = useMemo(() => hasNewer ? windowRows : [...windowRows, ...pendingRows], [hasNewer, pendingRows, windowRows]);
-  useEffect(() => { reportRead(); }, [isFollowing, messages, reportRead]);
+  // 已读游标是账号级的：任何一台设备推进它，其余设备都不再显示未读。所以只有用户真的在
+  // 这个会话里操作过，才允许把新到的消息算作已读；开着窗口发呆不等于读过。
+  const interactedAt = useRef(Date.now());
+  useEffect(() => {
+    const touched = () => { interactedAt.current = Date.now(); reportRead(); };
+    const events = ['pointerdown', 'keydown', 'wheel', 'touchstart'] as const;
+    for (const event of events) document.addEventListener(event, touched, { passive: true });
+    return () => { for (const event of events) document.removeEventListener(event, touched); };
+  }, [reportRead]);
+  useEffect(() => {
+    if (Date.now() - interactedAt.current < 5_000) reportRead();
+  }, [isFollowing, messages, reportRead]);
 
   return { messages, phase, problem, problemKind, notice, clearNotice: () => setNotice(''),
     pageError, busy, hasOlder, hasNewer, following: isFollowing, follow, scroll, load, locate, send,
