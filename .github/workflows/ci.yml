@@ -151,7 +151,7 @@ jobs:
         run: |
           docker run --detach --rm --name closechat-ci-s3 --publish 127.0.0.1:9000:9000 \
             --env MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" --env MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
-            minio/minio:RELEASE.2025-04-22T22-12-26Z server /data
+            cgr.dev/chainguard/minio:latest server /data
           curl --fail --silent --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:9000/minio/health/ready
           aws --endpoint-url "$CLOSECHAT_TEST_S3_ENDPOINT" s3api create-bucket --bucket closechat-ci-primary
           aws --endpoint-url "$CLOSECHAT_TEST_S3_ENDPOINT" s3api create-bucket --bucket closechat-ci-rotation
