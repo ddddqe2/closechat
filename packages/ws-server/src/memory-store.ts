@@ -2,8 +2,8 @@
  * Process-local implementation of the delivery contract, used for development and
  * for exercising the gateway without a database. Restarting it loses state by design.
  */
-import type { AppendInput, AppendResult, DeviceKeyStore, HistoryQuery, MessageStore, StoredMessage } from '@closechat/shared/chat-store';
-import type { ConversationState } from '@closechat/shared/protocol';
+import { messageContent, type AppendInput, type AppendResult, type DeviceKeyStore, type HistoryQuery, type MessageStore, type RecallInput, type StoredMessage, type SystemMessageInput } from '@closechat/shared/chat-store';
+import { messageSummary, type ConversationState, type ImageAttachment, type MessageContent } from '@closechat/shared/protocol';
 
 interface Conversation {
   id: string;
@@ -24,6 +24,11 @@ export class MemoryStore implements MessageStore {
   private readonly friendPairs = new Map<string, Set<string>>();
   private readonly devices = new Map<string, string[]>();
   private readonly conversationFriends = new Set<string>();
+  private readonly uploaded = new Map<string, { conversationId: string; ownerId: string; attachment: ImageAttachment }>();
+
+  stageImage(conversationId: string, ownerId: string, attachment: ImageAttachment): void {
+    this.uploaded.set(attachment.id, { conversationId, ownerId, attachment });
+  }
 
   registerDevice(accountId: string, deviceId: string): void {
     const list = this.devices.get(accountId) ?? [];
@@ -63,7 +68,55 @@ export class MemoryStore implements MessageStore {
   async append(input: AppendInput): Promise<AppendResult> {
     const key = input.senderAccountId + ':' + input.senderDeviceId + ':' + input.clientMsgId;
     const existing = this.idempotency.get(key);
-    if (existing) return { stored: existing, duplicate: true };
+    if (existing) {
+      if (existing.conversation_id !== input.conversationId || existing.body !== input.body
+        || existing.content?.reply_to?.reply_to_msg_id !== input.replySeq || existing.content?.attachment?.id !== input.mediaId) throw new Error('duplicate_conflict');
+      return { stored: this.project(existing), duplicate: true };
+    }
+    if (!this.conversationFriends.has(input.conversationId)) throw new Error('not_friends');
+    const staged = input.mediaId ? this.uploaded.get(input.mediaId) : undefined;
+    if (input.mediaId && (!staged || staged.conversationId !== input.conversationId || staged.ownerId !== input.senderAccountId)) throw new Error('invalid_attachment');
+    const target = input.replySeq === undefined ? undefined : this.messages.get(input.conversationId)?.find(row => row.seq === input.replySeq);
+    if (input.replySeq !== undefined && (!target || target.content?.system || this.recalled.has(target.server_msg_id))) throw new Error('invalid_reply');
+    const content: MessageContent = { text: input.body };
+    if (target) content.reply_to = {
+      reply_to_msg_id: target.seq, quote_text: target.body.slice(0, 240), sender_account_id: target.sender_account_id,
+      ...(target.content?.attachment ? { reply_media: 'image' } : {}),
+    };
+    if (staged) content.attachment = staged.attachment;
+    const stored = this.insert(input, content);
+    if (staged) this.uploaded.delete(staged.attachment.id);
+    return { stored, duplicate: false };
+  }
+
+  async appendSystem(input: SystemMessageInput): Promise<StoredMessage | null> {
+    const id = '~' + (input.operationId ?? crypto.randomUUID());
+    const key = input.senderAccountId + ':' + input.senderDeviceId + ':' + id;
+    if (this.idempotency.has(key)) return null;
+    return this.insert({ ...input, clientMsgId: id, chatType: 'cloud', body: '' }, { text: '', system: input.system }, input.audienceAccountId, input.anchorSeq);
+  }
+
+  private readonly recalled = new Set<string>();
+
+  async recall(input: RecallInput): Promise<StoredMessage | null> {
+    if (!(await this.participants(input.conversationId)).includes(input.senderAccountId)) throw new Error('not_a_member');
+    const target = this.messages.get(input.conversationId)?.find(row => row.seq === input.seq);
+    if (!target || target.sender_account_id !== input.senderAccountId || target.content?.system) throw new Error('recall_forbidden');
+    if (this.recalled.has(target.server_msg_id)) return null;
+    this.recalled.add(target.server_msg_id);
+    return this.insert({ ...input, body: '', chatType: 'cloud', clientMsgId: 'recall:' + input.seq },
+      { text: '', system: { kind: 'recall', target_seq: input.seq } }, undefined, input.seq);
+  }
+
+  private project(message: StoredMessage): StoredMessage {
+    if (this.recalled.has(message.server_msg_id)) return { ...message, body: '', content: { text: '', is_recalled: true } };
+    const content = message.content;
+    const target = content?.reply_to && this.messages.get(message.conversation_id)?.find(row => row.seq === content.reply_to?.reply_to_msg_id);
+    return target && this.recalled.has(target.server_msg_id) ? { ...message, content: { ...content!, reply_recalled: true } } : message;
+  }
+
+  private insert(input: AppendInput, content?: MessageContent, audienceAccountId?: string, anchorSeq?: number): StoredMessage {
+    const key = input.senderAccountId + ':' + input.senderDeviceId + ':' + input.clientMsgId;
     const conversation = this.conversations.get(input.conversationId);
     if (!conversation) throw new Error('conversation_missing');
     conversation.seq += 1;
@@ -75,6 +128,9 @@ export class MemoryStore implements MessageStore {
       sender_device_id: input.senderDeviceId,
       chat_type: 'cloud',
       body: input.body,
+      ...(content ? { content } : {}),
+      ...(audienceAccountId ? { audienceAccountId } : {}),
+      ...(anchorSeq !== undefined ? { anchorSeq } : {}),
       created_at: input.now,
     };
     const list = this.messages.get(conversation.id) ?? [];
@@ -82,38 +138,40 @@ export class MemoryStore implements MessageStore {
     this.messages.set(conversation.id, list);
     this.idempotency.set(key, stored);
     for (const account of conversation.participants) {
+      if (audienceAccountId && account !== audienceAccountId) continue;
       for (const device of this.devices.get(account) ?? []) {
         const queue = this.queues.get(device) ?? [];
         queue.push(stored);
         this.queues.set(device, queue);
       }
     }
-    return { stored, duplicate: false };
+    return stored;
   }
 
   async history(conversationId: string, query: HistoryQuery): Promise<StoredMessage[]> {
     const all = this.messages.get(conversationId) ?? [];
     const filtered = all.filter(message =>
-      (query.afterSeq === undefined || message.seq > query.afterSeq)
+      (!query.viewerId || !message.audienceAccountId || message.audienceAccountId === query.viewerId)
+      && (query.afterSeq === undefined || message.seq > query.afterSeq)
       && (query.beforeSeq === undefined || message.seq < query.beforeSeq));
     // Same shape as the SQL adapter: a backward page is the last N rows, returned oldest-first.
-    if (query.order === 'descending') return filtered.slice(-query.limit);
-    return filtered.slice(0, query.limit);
+    if (query.order === 'descending') return filtered.slice(-query.limit).map(row => this.project(row));
+    return filtered.slice(0, query.limit).map(row => this.project(row));
   }
 
   async conversationFor(accountId: string, conversationId: string): Promise<ConversationState | null> {
     const conversation = this.conversations.get(conversationId);
     if (!conversation || !conversation.participants.includes(accountId)) return null;
     const peer = conversation.participants.find((id) => id !== accountId) ?? accountId;
-    const last = this.messages.get(conversationId)?.at(-1);
+    const last = this.messages.get(conversationId)?.findLast(row => !row.audienceAccountId || row.audienceAccountId === accountId);
     const read = this.reads.get(accountId + '|' + conversationId) ?? 0;
     return {
       conversation_id: conversationId,
       peer_account_id: peer, peer_username: peer, peer_nickname: peer, peer_avatar: null,
-      last_seq: conversation.seq,
+      last_seq: last?.seq ?? 0,
       last_message_at: last?.created_at ?? conversation.createdAt,
-      last_message: last ? { seq: last.seq, text: preview(last.body), at: last.created_at, sender_account_id: last.sender_account_id } : null,
-      unread: (this.messages.get(conversationId) ?? []).filter((m) => m.seq > read && m.sender_account_id !== accountId).length,
+      last_message: last ? { seq: last.seq, text: preview(messageSummary(messageContent(this.project(last)))), at: last.created_at, sender_account_id: last.sender_account_id } : null,
+      unread: (this.messages.get(conversationId) ?? []).filter((m) => m.seq > read && m.sender_account_id !== accountId && !m.content?.system && !this.recalled.has(m.server_msg_id)).length,
       is_friend: await this.isFriend(accountId, conversationId),
       presence: 'unknown',
     };
@@ -148,7 +206,7 @@ export class MemoryStore implements MessageStore {
 
   async drain(deviceId: string, cursor: number, limit: number): Promise<StoredMessage[]> {
     const queue = this.queues.get(deviceId) ?? [];
-    return queue.filter((message) => message.seq > cursor).slice(0, limit);
+    return queue.filter((message) => message.seq > cursor).slice(0, limit).map(row => this.project(row));
   }
 
   async isFriend(accountId: string, conversationId: string): Promise<boolean> {

@@ -4,7 +4,7 @@
  */
 import { createContext, useContext, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import type { ServerFrame } from '@closechat/shared/protocol';
-import type { DeviceSession } from '@closechat/shared/client-crypto';
+import { base64ToBytes, openMessage, type DeviceSession } from '@closechat/shared/client-crypto';
 import { ChatSocket, socketStore } from './socket.ts';
 import {
   applyPresence, conversationsStore, friendsStore, removeFriend, setConversations, upsertConversation, upsertFriend,
@@ -44,6 +44,16 @@ export function SocketProvider({ token, deviceId, device, children }: {
     if (wired.current) return;
     wired.current = true;
     const unsubscribe = chats.subscribe((frame: ServerFrame) => {
+      if (frame.type === 'message.new' || frame.type === 'sync.response') {
+        const offscreen = (frame.type === 'message.new' ? [frame.message] : frame.messages)
+          .filter(message => !chats.hasTimeline(message.conversation_id));
+        if (offscreen.length) void Promise.all(offscreen.map(async message => {
+          try {
+            await openMessage(device.authKey, base64ToBytes(message.ciphertext), 'server-to-client');
+            return message.server_msg_id;
+          } catch { return null; }
+        })).then(ids => chats.ackSync(ids.filter((id): id is string => id !== null)));
+      }
       if (frame.type === 'sync.response') {
         setConversations(frame.conversations);
         friendsStore.set({ phase: 'ready', friends: frame.friends.map(toFriend), requests: frame.requests.map(toRequest), error: '' });
@@ -81,7 +91,7 @@ export function SocketProvider({ token, deviceId, device, children }: {
       chats.stop();
       wired.current = false;
     };
-  }, [chats]);
+  }, [chats, device]);
 
   return <SocketContext.Provider value={chats}>{children}</SocketContext.Provider>;
 }

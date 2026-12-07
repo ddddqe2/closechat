@@ -8,11 +8,11 @@ import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { randomBytes } from 'node:crypto';
 import {
-  parseClientFrame, PROTOCOL_VERSION,
+  parseClientFrame, parseSendMessageBody, PROTOCOL_VERSION,
   type ClientFrame, type ConversationState, type DeliveredMessage, type ErrorCode, type FriendState,
   type Presence, type ServerFrame,
 } from '@closechat/shared/protocol';
-import type { DeviceKeyStore, MessageStore, StoredMessage } from '@closechat/shared/chat-store';
+import { messageContent, type DeviceKeyStore, type MessageStore, type StoredMessage } from '@closechat/shared/chat-store';
 import { MemoryPresence, type PresenceStore } from './presence.ts';
 
 export interface Authenticator {
@@ -44,6 +44,7 @@ interface Session {
   salt: bigint;
   lastMsgId: bigint;
   lastSeq: number;
+  syncBatch?: { requestId: string; remaining: Set<string> };
 }
 
 const AUTH_TIMEOUT_MS = 10_000;
@@ -108,10 +109,14 @@ export class ChatGateway {
       session.alive = true;
       void this.presence.refresh(session.accountId, session.deviceId).catch(() => undefined);
     });
+    let receiving = Promise.resolve();
+    let queuedFrames = 0;
     socket.on('message', (data) => {
-      void this.receive(socket, data.toString()).catch(() => this.send(socket, {
-        type: 'error', request_id: null, code: 'internal', message: 'Request could not be processed',
-      }));
+      if (queuedFrames >= 40) { socket.close(1013, 'frame_backlog'); return; }
+      queuedFrames++;
+      receiving = receiving.then(() => socket.readyState === socket.OPEN ? this.receive(socket, data.toString()) : undefined)
+        .catch(() => this.send(socket, { type: 'error', request_id: null, code: 'internal', message: 'Request could not be processed' }))
+        .finally(() => { queuedFrames--; });
     });
     socket.on('error', () => socket.terminate());
   }
@@ -159,6 +164,9 @@ export class ChatGateway {
       case 'message.send':
         await this.onSend(session, frame);
         return;
+      case 'message.recall':
+        await this.onRecall(session, frame);
+        return;
       case 'sync.request':
         await this.onSync(session, frame);
         return;
@@ -166,7 +174,15 @@ export class ChatGateway {
         const ids = [...new Set(frame.message_ids)].filter(id => session.offered.has(id));
         if (!ids.length) return;
         await this.options.store.confirmDelivery(session.deviceId, ids);
-        for (const id of ids) session.offered.delete(id);
+        for (const id of ids) {
+          session.offered.delete(id);
+          session.syncBatch?.remaining.delete(id);
+        }
+        if (session.syncBatch?.remaining.size === 0) {
+          const requestId = session.syncBatch.requestId;
+          delete session.syncBatch;
+          await this.onSync(session, { type: 'sync.request', request_id: requestId, cursors: [] });
+        }
         return;
       }
       case 'message.read':
@@ -255,7 +271,7 @@ export class ChatGateway {
 
   private async seal(message: StoredMessage, deviceId: string): Promise<string | null> {
     return this.options.keys
-      .sealForDevice(deviceId, Buffer.from(JSON.stringify({ text: message.body }), 'utf8'))
+      .sealForDevice(deviceId, Buffer.from(JSON.stringify(messageContent(message)), 'utf8'))
       .catch(() => null);
   }
 
@@ -269,54 +285,84 @@ export class ChatGateway {
       this.fail(session.socket, 'not_a_member', frame.request_id, 'Conversation is not available');
       return;
     }
-    if (!await this.options.store.isFriend(session.accountId, frame.conversation_id)) {
-      this.fail(session.socket, 'not_friends', frame.request_id, 'Friendship is required to send messages');
-      return;
-    }
-    let plaintext: Buffer;
-    try {
-      const { header, payload } = await this.options.keys.openFromDevice(session.deviceId, Buffer.from(frame.ciphertext, 'base64'));
-      const now = Math.floor(this.now() / 1000);
-      if (header.sessionId !== session.wireId || header.salt !== session.salt ||
-          Math.abs(now - header.timestamp) > 60 || header.msgId >> 32n !== BigInt(header.timestamp) ||
-          (header.msgId & 3n) !== 0n || header.msgId <= session.lastMsgId || header.seqNo <= session.lastSeq) {
-        throw new Error('invalid_packet_context');
-      }
-      session.lastMsgId = header.msgId;
-      session.lastSeq = header.seqNo;
-      plaintext = payload;
-    } catch {
-      this.fail(session.socket, 'invalid_frame', frame.request_id, 'Payload could not be opened');
-      return;
-    }
-    let body: string;
-    try {
-      const decoded = JSON.parse(plaintext.toString('utf8')) as { text?: unknown };
-      if (typeof decoded.text !== 'string' || decoded.text.length === 0 || decoded.text.length > 8000) throw new Error('bad body');
-      body = decoded.text;
-    } catch {
+    const payload = await this.openAction(session, frame.ciphertext);
+    const decoded = parseSendMessageBody(payload);
+    if (!decoded) {
       this.fail(session.socket, 'invalid_frame', frame.request_id, 'Message body is invalid');
       return;
     }
-    const appended = await this.options.store.append({
-      conversationId: frame.conversation_id, senderAccountId: session.accountId,
-      senderDeviceId: session.deviceId, clientMsgId: frame.client_msg_id,
-      chatType: 'cloud', body, now: this.now(),
-    });
+    let appended;
+    try {
+      appended = await this.options.store.append({
+        conversationId: frame.conversation_id, senderAccountId: session.accountId,
+        senderDeviceId: session.deviceId, clientMsgId: frame.client_msg_id,
+        chatType: 'cloud', body: decoded.text, now: this.now(),
+        ...(decoded.media_id ? { mediaId: decoded.media_id } : {}),
+        ...(decoded.reply_to ? { replySeq: decoded.reply_to.reply_to_msg_id } : {}),
+      });
+    } catch (error) {
+      const code = error instanceof Error ? error.message : '';
+      if (code === 'not_friends') {
+        this.fail(session.socket, 'not_friends', frame.request_id, 'Friendship is required to send messages');
+        const notice = await this.options.store.appendSystem({
+          conversationId: frame.conversation_id, senderAccountId: session.accountId, senderDeviceId: session.deviceId,
+          system: { kind: 'not_friends' }, audienceAccountId: session.accountId, operationId: frame.client_msg_id, now: this.now(),
+        });
+        if (notice) await this.publishCommitted(notice, participants);
+        return;
+      }
+      if (code !== 'duplicate_conflict' && code !== 'invalid_attachment' && code !== 'invalid_reply' && code !== 'not_a_member' && code !== 'message_upgrade_pending') throw error;
+      this.fail(session.socket, code, frame.request_id, code);
+      return;
+    }
     this.send(session.socket, {
       type: 'message.ack', request_id: frame.request_id, client_msg_id: frame.client_msg_id,
-      server_msg_id: appended.stored.server_msg_id, seq: appended.stored.seq,
+      server_msg_id: appended.stored.server_msg_id, seq: appended.stored.seq, duplicate: appended.duplicate,
     });
-    if (!appended.duplicate) await this.fanout(participants, appended.stored);
-    for (const device of this.socketsOf(session.accountId)) {
-      if (device === session) continue;
-      const conversation = await this.options.store.conversationFor(device.accountId, frame.conversation_id);
-      if (conversation) this.send(device.socket, { type: 'conversation.update', conversation: await this.decorateConversation(session.accountId, conversation) });
+    if (!appended.duplicate) await this.publishCommitted(appended.stored, participants);
+  }
+
+  private async openAction(session: Session, ciphertext: string): Promise<unknown> {
+    try {
+      const { header, payload } = await this.options.keys.openFromDevice(session.deviceId, Buffer.from(ciphertext, 'base64'));
+      const now = Math.floor(this.now() / 1000);
+      if (header.sessionId !== session.wireId || header.salt !== session.salt ||
+          Math.abs(now - header.timestamp) > 60 || header.msgId >> 32n !== BigInt(header.timestamp) ||
+          (header.msgId & 3n) !== 0n || header.msgId <= session.lastMsgId || header.seqNo <= session.lastSeq) return null;
+      session.lastMsgId = header.msgId;
+      session.lastSeq = header.seqNo;
+      return JSON.parse(payload.toString('utf8')) as unknown;
+    } catch {
+      return null;
     }
   }
 
-  private async fanout(participants: string[], stored: StoredMessage): Promise<void> {
+  private async onRecall(session: Session, frame: Extract<ClientFrame, { type: 'message.recall' }>): Promise<void> {
+    const body = await this.openAction(session, frame.ciphertext) as { conversation_id?: string; seq?: number; action?: string } | null;
+    if (body?.conversation_id !== frame.conversation_id || body.seq !== frame.seq || body.action !== 'recall') {
+      this.fail(session.socket, 'invalid_frame', frame.request_id, 'Recall payload is invalid');
+      return;
+    }
+    let system: StoredMessage | null;
+    try {
+      system = await this.options.store.recall({
+        conversationId: frame.conversation_id, seq: frame.seq, senderAccountId: session.accountId,
+        senderDeviceId: session.deviceId, now: this.now(),
+      });
+    } catch (error) {
+      const code = error instanceof Error ? error.message : '';
+      if (code !== 'recall_forbidden' && code !== 'not_a_member' && code !== 'secret_unsupported' && code !== 'message_upgrade_pending') throw error;
+      this.fail(session.socket, code, frame.request_id, code);
+      return;
+    }
+    this.send(session.socket, { type: 'message.recall.ack', request_id: frame.request_id });
+    if (system) await this.publishCommitted(system);
+  }
+
+  async publishCommitted(stored: StoredMessage, participants?: string[]): Promise<void> {
+    participants ??= await this.options.store.participants(stored.conversation_id);
     for (const accountId of participants) {
+      if (stored.audienceAccountId && stored.audienceAccountId !== accountId) continue;
       for (const deviceId of await this.options.store.devicesOf(accountId)) {
         const live = this.byDevice.get(deviceId);
         if (!live) continue;
@@ -326,6 +372,7 @@ export class ChatGateway {
           conversation_id: stored.conversation_id, server_msg_id: stored.server_msg_id, seq: stored.seq,
           sender_account_id: stored.sender_account_id, sender_device_id: stored.sender_device_id,
           chat_type: stored.chat_type, created_at: stored.created_at, ciphertext: sealed,
+          ...(stored.anchorSeq === undefined ? {} : { anchor_seq: stored.anchorSeq }),
         } });
         const conversation = await this.options.store.conversationFor(accountId, stored.conversation_id);
         if (conversation) this.send(live.socket, { type: 'conversation.update', conversation: await this.decorateConversation(accountId, conversation) });
@@ -343,19 +390,19 @@ export class ChatGateway {
   }
 
   private async onSync(session: Session, frame: Extract<ClientFrame, { type: 'sync.request' }>): Promise<void> {
-    const pageSize = this.options.historyPageSize ?? 200;
+    const pageSize = Math.min(this.options.historyPageSize ?? 200, 200);
     const collected = new Map<string, StoredMessage>();
+    const queued = await this.options.store.drain(session.deviceId, 0, pageSize + 1);
+    for (const message of queued.slice(0, pageSize)) collected.set(message.server_msg_id, message);
     for (const cursor of frame.cursors) {
+      if (collected.size >= pageSize) break;
       const conversation = await this.options.store.conversationFor(session.accountId, cursor.conversation_id);
       if (!conversation) continue;
       for (const message of await this.options.store.history(cursor.conversation_id, {
-        afterSeq: cursor.after_seq, limit: pageSize, order: 'ascending',
+        afterSeq: cursor.after_seq, limit: pageSize, order: 'ascending', viewerId: session.accountId,
       })) {
         collected.set(message.server_msg_id, message);
       }
-    }
-    for (const queued of await this.options.store.drain(session.deviceId, 0, pageSize)) {
-      collected.set(queued.server_msg_id, queued);
     }
     const messages: DeliveredMessage[] = [];
     for (const message of [...collected.values()].slice(0, pageSize)) {
@@ -365,8 +412,12 @@ export class ChatGateway {
         conversation_id: message.conversation_id, server_msg_id: message.server_msg_id, seq: message.seq,
         sender_account_id: message.sender_account_id, sender_device_id: message.sender_device_id,
         chat_type: message.chat_type, created_at: message.created_at, ciphertext: sealed,
+        ...(message.anchorSeq === undefined ? {} : { anchor_seq: message.anchorSeq }),
       });
     }
+    if (queued.length > pageSize && messages.length) {
+      session.syncBatch = { requestId: frame.request_id, remaining: new Set(messages.map(message => message.server_msg_id)) };
+    } else delete session.syncBatch;
     messages.sort((a, b) => a.seq - b.seq);
     const friends = await this.options.store.friendsOf(session.accountId).catch(() => []);
     const requests = await this.options.store.pendingRequests(session.accountId).catch(() => []);

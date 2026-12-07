@@ -3,7 +3,7 @@
  * reconnect. Only connection.ready opens the send gate; the caller additionally waits
  * for its first sync.response before treating the session as ready.
  */
-import { PROTOCOL_VERSION, type ClientFrame, type ServerFrame } from '@closechat/shared/protocol';
+import { PROTOCOL_VERSION, type ClientFrame, type SendMessageBody, type ServerFrame } from '@closechat/shared/protocol';
 import { base64ToBytes, bytesToBase64, sealMessage, type DeviceSession } from '@closechat/shared/client-crypto';
 import { createStore } from './stores.ts';
 import { randomUuid } from './platform-crypto.ts';
@@ -40,6 +40,16 @@ export class ChatSocket {
   private readonly options: ChatSocketOptions;
 
   private readonly listeners = new Set<(frame: ServerFrame) => void>();
+  private readonly timelineSubscriptions = new Set<string>();
+
+  claimTimeline(conversationId: string): () => void {
+    this.timelineSubscriptions.add(conversationId);
+    return () => { this.timelineSubscriptions.delete(conversationId); };
+  }
+
+  hasTimeline(conversationId: string): boolean {
+    return this.timelineSubscriptions.has(conversationId);
+  }
 
   subscribe(listener: (frame: ServerFrame) => void): () => void {
     this.listeners.add(listener);
@@ -91,27 +101,41 @@ export class ChatSocket {
     this.connect();
   }
 
-  sendText(conversationId: string, text: string, clientMsgId?: string): string {
-    const localId = clientMsgId ?? randomUuid();
+  private sealing = Promise.resolve();
+
+  sendMessage(conversationId: string, body: SendMessageBody, clientMsgId = randomUuid()): string {
+    this.sendSealed(clientMsgId, body, ciphertext => ({
+      type: 'message.send', request_id: clientMsgId, client_msg_id: clientMsgId,
+      conversation_id: conversationId, chat_type: 'cloud', ciphertext,
+    }));
+    return clientMsgId;
+  }
+
+  recall(conversationId: string, seq: number): string {
+    const id = randomUuid();
+    this.sendSealed(id, { action: 'recall', conversation_id: conversationId, seq }, ciphertext => ({
+      type: 'message.recall', request_id: id, conversation_id: conversationId, seq, ciphertext,
+    }));
+    return id;
+  }
+
+  private sendSealed(requestId: string, body: unknown, frame: (ciphertext: string) => ClientFrame): void {
     const wire = this.wire;
     const socket = this.socket;
-    if (!wire || !socket || socket.readyState !== WebSocket.OPEN) throw new Error('socket_not_ready');
-    const timestamp = Math.floor(Date.now() / 1000);
-    let msgId = (BigInt(timestamp) << 32n) | BigInt((Math.floor(Math.random() * 0x1_0000_0000) & 0xffff_fffc) >>> 0);
-    if (msgId <= wire.lastMsgId) msgId = wire.lastMsgId + 4n;
-    const seqNo = wire.seqNo + 1;
-    wire.seqNo = seqNo;
-    wire.lastMsgId = msgId;
-    void sealMessage(this.options.keys.authKey, new TextEncoder().encode(JSON.stringify({ text })), 'client-to-server', {
-      salt: wire.salt, sessionId: wire.sessionId, msgId, seqNo, timestamp,
-    }).then((sealed) => {
-      if (this.socket !== socket || this.wire !== wire || socket.readyState !== WebSocket.OPEN) return;
-      this.emit({
-        type: 'message.send', request_id: localId, client_msg_id: localId,
-        conversation_id: conversationId, chat_type: 'cloud', ciphertext: bytesToBase64(sealed),
+    if (!wire || !socket || socket.readyState !== WebSocket.OPEN || !this.synced) throw new Error('socket_not_ready');
+    this.sealing = this.sealing.then(async () => {
+      if (this.socket !== socket || this.wire !== wire || socket.readyState !== WebSocket.OPEN) throw new Error('socket_not_ready');
+      const timestamp = Math.floor(Date.now() / 1000);
+      let msgId = (BigInt(timestamp) << 32n) | BigInt((Math.floor(Math.random() * 0x1_0000_0000) & 0xffff_fffc) >>> 0);
+      if (msgId <= wire.lastMsgId) msgId = wire.lastMsgId + 4n;
+      const seqNo = ++wire.seqNo;
+      wire.lastMsgId = msgId;
+      const sealed = await sealMessage(this.options.keys.authKey, new TextEncoder().encode(JSON.stringify(body)), 'client-to-server', {
+        salt: wire.salt, sessionId: wire.sessionId, msgId, seqNo, timestamp,
       });
-    }).catch(() => this.handle({ type: 'error', request_id: localId, code: 'internal', message: '消息加密或发送失败' }));
-    return localId;
+      if (this.socket !== socket || this.wire !== wire || socket.readyState !== WebSocket.OPEN) throw new Error('socket_not_ready');
+      this.emit(frame(bytesToBase64(sealed)));
+    }).catch(() => this.handle({ type: 'error', request_id: requestId, code: 'internal', message: '消息加密或发送失败' }));
   }
 
   markRead(conversationId: string, seq: number): void {

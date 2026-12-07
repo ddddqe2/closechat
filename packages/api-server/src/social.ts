@@ -4,25 +4,27 @@
  * for whether a conversation may accept new messages. Friend changes are pushed to the
  * peer's live devices and recovered from the sync snapshot after a reconnect.
  */
-import type { Pool } from 'mysql2/promise';
+import type { Pool, PoolConnection, ResultSetHeader } from 'mysql2/promise';
+import type { MySqlChatStore } from './mysql-store.ts';
 import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { normalizeUsername, parseAvatarDataUrl, projectExactDiscovery, projectProfile, updateProfile, type ProfileRecord } from '@closechat/shared/profile';
 import type { ConversationState, FriendState, Presence, ServerFrame } from '@closechat/shared/protocol';
-import { resolveHistoryQuery, type HistoryQuery, type MessageStore } from '@closechat/shared/chat-store';
+import { readHistoryWindow, resolveHistoryQuery, type MessageStore, type StoredMessage } from '@closechat/shared/chat-store';
 import { EP } from '@closechat/shared/endpoints';
 
 export interface SocialEvents {
   toAccount(accountId: string, frame: ServerFrame): void;
+  publishMessage(message: StoredMessage): Promise<void>;
 }
 
 export interface SocialDeps {
   pool: Pool;
-  store: MessageStore;
+  store: MessageStore & Pick<MySqlChatStore, 'hasMessageExtension' | 'appendSystem'>;
   lookupLimit?: (remoteAddress: string, username: string) => Promise<{ allowed: boolean; retryAfterSeconds?: number }>;
   /** Daily rename budget; undefined disables renaming rather than allowing it unpoliced. */
   renameLimit?: (accountId: string, consume: boolean) => Promise<{ allowed: boolean; remaining: number }>;
-  history: (conversationId: string, query: HistoryQuery, deviceId: string) => Promise<Array<{ seq: number; ciphertext: string; sender: string; at: number }>>;
+  history: (messages: StoredMessage[], deviceId: string) => Promise<Array<{ seq: number; ciphertext: string; sender: string; at: number; anchor_seq?: number }>>;
   presence: (accountIds: readonly string[]) => Promise<Record<string, Presence>>;
   events: SocialEvents;
 }
@@ -39,7 +41,7 @@ function profilePrivacy(row: Record<string, any>) {
 function profileFromRow(row: Record<string, any>): ProfileRecord {
   const parsed = row.avatar_base64 ? parseAvatarDataUrl(row.avatar_base64) : { ok: true as const, avatar: null };
   return { accountId: row.account_id, username: row.username, nickname: row.nickname, bio: row.bio ?? '',
-    joinedAt: new Date(row.joined_at).toISOString(), avatar: parsed.ok ? parsed.avatar : null, privacy: profilePrivacy(row) };
+    joinedAt: new Date(Number(row.joined_at_ms)).toISOString(), avatar: parsed.ok ? parsed.avatar : null, privacy: profilePrivacy(row) };
 }
 
 async function normalizeAvatar(input: unknown): Promise<{ ok: true; avatar: string | null } | { ok: false; error: string }> {
@@ -71,7 +73,7 @@ async function friendship(pool: Pool, accountId: string, peerId: string): Promis
 
 async function findByUsername(pool: Pool, username: string) {
   const [rows] = await pool.execute(
-    'SELECT BIN_TO_UUID(account_id) AS account_id, username, nickname, bio, joined_at, avatar_base64, profile_visibility, nickname_visibility, bio_visibility, joined_at_visibility, searchable, shares_presence FROM users WHERE username = ? COLLATE ascii_general_ci AND status = \'active\' LIMIT 1',
+    'SELECT BIN_TO_UUID(account_id) AS account_id, username, nickname, bio, joined_at, UNIX_TIMESTAMP(joined_at) * 1000 AS joined_at_ms, avatar_base64, profile_visibility, nickname_visibility, bio_visibility, joined_at_visibility, searchable, shares_presence FROM users WHERE username = ? COLLATE ascii_general_ci AND status = \'active\' LIMIT 1',
     [username],
   );
   return (rows as Array<Record<string, any>>)[0];
@@ -139,7 +141,7 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
 
   if (path === EP.profile.self && method === 'GET') {
     const [rows] = await deps.pool.execute(
-      'SELECT BIN_TO_UUID(account_id) AS account_id, username, nickname, bio, joined_at, avatar_base64, profile_visibility, nickname_visibility, bio_visibility, joined_at_visibility, searchable, shares_presence FROM users WHERE account_id = UUID_TO_BIN(?) AND status = \'active\' LIMIT 1',
+      'SELECT BIN_TO_UUID(account_id) AS account_id, username, nickname, bio, joined_at, UNIX_TIMESTAMP(joined_at) * 1000 AS joined_at_ms, avatar_base64, profile_visibility, nickname_visibility, bio_visibility, joined_at_visibility, searchable, shares_presence FROM users WHERE account_id = UUID_TO_BIN(?) AND status = \'active\' LIMIT 1',
       [claims.sub],
     );
     const row = (rows as Array<Record<string, any>>)[0];
@@ -148,14 +150,14 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
       ? await deps.renameLimit(claims.sub, false).catch(() => ({ allowed: true, remaining: 0 }))
       : { allowed: true, remaining: 0 };
     ctx.body = { code: 0, message: 'ok', data: { account_id: row.account_id, username: row.username,
-      nickname: row.nickname, bio: row.bio, joined_at: new Date(row.joined_at).toISOString(), avatar: row.avatar_base64,
+      nickname: row.nickname, bio: row.bio, joined_at: new Date(Number(row.joined_at_ms)).toISOString(), avatar: row.avatar_base64,
       privacy: profilePrivacy(row), username_changes_remaining: renameBudget.remaining } };
     return true;
   }
 
   if (path === EP.profile.self && method === 'PATCH') {
     const [rows] = await deps.pool.execute(
-      'SELECT BIN_TO_UUID(account_id) AS account_id, username, nickname, bio, joined_at, avatar_base64, profile_visibility, nickname_visibility, bio_visibility, joined_at_visibility, searchable, shares_presence FROM users WHERE account_id = UUID_TO_BIN(?) AND status = \'active\' LIMIT 1',
+      'SELECT BIN_TO_UUID(account_id) AS account_id, username, nickname, bio, joined_at, UNIX_TIMESTAMP(joined_at) * 1000 AS joined_at_ms, avatar_base64, profile_visibility, nickname_visibility, bio_visibility, joined_at_visibility, searchable, shares_presence FROM users WHERE account_id = UUID_TO_BIN(?) AND status = \'active\' LIMIT 1',
       [claims.sub],
     );
     const row = (rows as Array<Record<string, any>>)[0];
@@ -234,7 +236,7 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
 
   if (path === EP.friends.list && method === 'GET') {
     const friends = await deps.store.friendsOf(claims.sub);
-    const statuses = await deps.presence(friends.map(friend => friend.account_id));
+    const statuses = await deps.presence(friends.map(friend => friend.account_id)).catch((): Record<string, Presence> => ({}));
     const data: FriendState[] = friends.map(friend => ({
       account_id: friend.account_id, username: friend.username, nickname: friend.nickname, avatar: friend.avatar,
       presence: friend.shares_presence ? statuses[friend.account_id] ?? 'offline' : 'unknown',
@@ -263,7 +265,7 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
       if (current === 'accepted') { write(409, 'already_friends', 'Already friends'); return true; }
       if (current === 'pending_out') { write(409, 'already_requested', 'Request already sent'); return true; }
       if (current === 'pending_in') {
-        await acceptPair(deps.pool, claims.sub, peer.account_id);
+        await acceptPair(deps, claims, peer.account_id);
         await pushAccepted(deps, claims.sub, peer.account_id);
         ctx.body = { code: 0, message: 'accepted', data: { status: 'accepted' } };
         return true;
@@ -290,7 +292,7 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
 
     if (path === EP.friends.accept) {
       if (current !== 'pending_in') { write(409, 'no_request', 'No incoming request'); return true; }
-      await acceptPair(deps.pool, claims.sub, peer.account_id);
+      await acceptPair(deps, claims, peer.account_id);
       await pushAccepted(deps, claims.sub, peer.account_id);
       ctx.body = { code: 0, message: 'accepted', data: { status: 'accepted' } };
       return true;
@@ -333,13 +335,19 @@ export async function handleSocial(ctx: any, deps: SocialDeps, claims: { sub: st
     const conversationId = path.slice((EP.conversations.list + '/').length, path.length - '/messages'.length);
     const state = await deps.store.conversationFor(claims.sub, conversationId);
     if (!state) { write(403, 'not_a_member', 'Conversation is unavailable'); return true; }
-    const query = resolveHistoryQuery(ctx.query);
-    const messages = await deps.history(conversationId, query, claims.deviceId);
-    // A descending page comes back oldest-first, so the first row is the next cursor.
-    const hasMore = messages.length === query.limit;
+    const around = ctx.query.around_seq;
+    const anchor = around === undefined ? undefined : sequenceArg(around);
+    if (around !== undefined && (!anchor || anchor >= Number.MAX_SAFE_INTEGER || ctx.query.before_seq !== undefined || ctx.query.after_seq !== undefined)) {
+      write(400, 'invalid_request', 'Expected a single message position');
+      return true;
+    }
+    const window = await readHistoryWindow(deps.store, conversationId, { ...resolveHistoryQuery(ctx.query), viewerId: claims.sub }, state.last_seq, anchor);
+    if (!window) { write(404, 'not_found', 'Message is unavailable'); return true; }
+    const messages = await deps.history(window.messages, claims.deviceId);
     ctx.body = { code: 0, message: 'ok', data: {
       messages, conversation: (await decorate(deps, claims.sub, [state]))[0],
-      has_more: hasMore, next_before: messages.length ? messages[0]!.seq : null,
+      has_more: window.hasOlder, next_before: messages[0]?.seq ?? null,
+      has_newer: window.hasNewer, next_after: messages.at(-1)?.seq ?? null,
     } };
     return true;
   }
@@ -365,9 +373,11 @@ function fieldOf(error: string): string {
 }
 
 /** Presence is shown only for friends that opted in; everything else stays unknown. */
-async function decorate(deps: SocialDeps, viewerId: string, conversations: ConversationState[]): Promise<ConversationState[]> {
+export async function decorate(deps: SocialDeps, viewerId: string, conversations: ConversationState[]): Promise<ConversationState[]> {
   const friends = await deps.store.friendsOf(viewerId);
-  const statuses = await deps.presence(conversations.map(conversation => conversation.peer_account_id));
+  // Presence is a soft signal. Redis failure must not turn a readable history into 503.
+  const statuses = await deps.presence(conversations.map(conversation => conversation.peer_account_id))
+    .catch((): Record<string, Presence> => ({}));
   return conversations.map(conversation => {
     const shared = friends.find(friend => friend.account_id === conversation.peer_account_id)?.shares_presence ?? false;
     const status = shared ? statuses[conversation.peer_account_id] : undefined;
@@ -401,32 +411,20 @@ async function pushConversations(deps: SocialDeps, accountId: string, peerId: st
   }
 }
 
-async function acceptPair(pool: Pool, accountId: string, peerId: string): Promise<void> {
-  await pool.execute(
-    'UPDATE friends SET status = \'accepted\', updated_at = NOW(3) WHERE (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?)) OR (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?))',
-    [accountId, peerId, peerId, accountId],
-  );
-}
-
-export async function openConversation(pool: Pool, a: string, b: string): Promise<string> {
-  const [rows] = await pool.execute(
-    `SELECT BIN_TO_UUID(c.conversation_id) AS conversation_id FROM conversations c
-       JOIN conversation_members m1 ON m1.conversation_id = c.conversation_id AND m1.account_id = UUID_TO_BIN(?)
-       JOIN conversation_members m2 ON m2.conversation_id = c.conversation_id AND m2.account_id = UUID_TO_BIN(?)
-      WHERE c.chat_type = 'cloud' LIMIT 1`,
-    [a, b],
-  );
-  const existing = (rows as Array<{ conversation_id: string }>)[0];
-  if (existing) return existing.conversation_id;
-  const conversationId = randomUUID();
-  const connection = await pool.getConnection();
+async function acceptPair(deps: SocialDeps, claims: { sub: string; deviceId: string }, peerId: string): Promise<void> {
+  const connection = await deps.pool.getConnection();
+  let message: StoredMessage | null = null;
   try {
     await connection.beginTransaction();
-    await connection.execute('INSERT INTO conversations (conversation_id, chat_type) VALUES (UUID_TO_BIN(?), \'cloud\')', [conversationId]);
-    await connection.execute(
-      'INSERT INTO conversation_members (conversation_id, account_id) VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?)), (UUID_TO_BIN(?), UUID_TO_BIN(?))',
-      [conversationId, a, conversationId, b],
+    const [changed] = await connection.execute<ResultSetHeader>(
+      "UPDATE friends SET status = 'accepted', updated_at = NOW(3) WHERE status = 'pending' AND requested_by = UUID_TO_BIN(?) AND ((account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?)) OR (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?)))",
+      [peerId, claims.sub, peerId, peerId, claims.sub],
     );
+    if (changed.affectedRows && deps.store.hasMessageExtension) {
+      const conversationId = await findOrCreateConversation(connection, claims.sub, peerId);
+      message = await deps.store.appendSystem({ conversationId, senderAccountId: claims.sub, senderDeviceId: claims.deviceId,
+        system: { kind: 'friend_added' }, now: Date.now() }, connection);
+    }
     await connection.commit();
   } catch (error) {
     await connection.rollback().catch(() => undefined);
@@ -434,5 +432,40 @@ export async function openConversation(pool: Pool, a: string, b: string): Promis
   } finally {
     connection.release();
   }
+  if (message) await deps.events.publishMessage(message);
+}
+
+export async function openConversation(pool: Pool, a: string, b: string): Promise<string> {
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const conversationId = await findOrCreateConversation(connection, a, b);
+    await connection.commit();
+    return conversationId;
+  } catch (error) {
+    await connection.rollback().catch(() => undefined);
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
+async function findOrCreateConversation(connection: PoolConnection, a: string, b: string): Promise<string> {
+  await connection.execute('SELECT account_id FROM users WHERE account_id IN (UUID_TO_BIN(?), UUID_TO_BIN(?)) ORDER BY account_id FOR UPDATE', [a, b]);
+  const [rows] = await connection.execute(
+    "SELECT BIN_TO_UUID(c.conversation_id) AS conversation_id FROM conversations c " +
+    "JOIN conversation_members m1 ON m1.conversation_id = c.conversation_id AND m1.account_id = UUID_TO_BIN(?) " +
+    "JOIN conversation_members m2 ON m2.conversation_id = c.conversation_id AND m2.account_id = UUID_TO_BIN(?) " +
+    "WHERE c.chat_type = 'cloud' LIMIT 1",
+    [a, b],
+  );
+  const existing = (rows as Array<{ conversation_id: string }>)[0];
+  if (existing) return existing.conversation_id;
+  const conversationId = randomUUID();
+  await connection.execute("INSERT INTO conversations (conversation_id, chat_type) VALUES (UUID_TO_BIN(?), 'cloud')", [conversationId]);
+  await connection.execute(
+    'INSERT INTO conversation_members (conversation_id, account_id) VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?)), (UUID_TO_BIN(?), UUID_TO_BIN(?))',
+    [conversationId, a, conversationId, b],
+  );
   return conversationId;
 }

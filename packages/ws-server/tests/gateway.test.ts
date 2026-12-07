@@ -28,7 +28,7 @@ function makeFixture(): Fixture {
   };
 }
 
-async function harness() {
+async function harness(historyPageSize?: number) {
   const store = new MemoryStore();
   const keys = new MemoryDeviceKeys();
   const fixtures = new Map<string, Fixture>();
@@ -43,7 +43,7 @@ async function harness() {
   }
   store.addConversation('conv-1', ['acc-a', 'acc-b']);
   const gateway = new ChatGateway({
-    store, keys, now: () => NOW,
+    store, keys, now: () => NOW, ...(historyPageSize ? { historyPageSize } : {}),
     auth: {
       async resolve(token, deviceId) {
         const table: Record<string, { accountId: string; devices: string[] }> = {
@@ -210,6 +210,100 @@ test('secret chat and non-member senders are refused without writing', async (t)
   outsider.send({ type: 'message.send', request_id: 's2', client_msg_id: 'c2', conversation_id: 'conv-unknown', chat_type: 'cloud', ciphertext: payload });
   assert.equal((await outsider.next((f) => f.type === 'error' && f.request_id === 's2', 'member')).code, 'not_a_member');
   assert.deepEqual(await h.store.history('conv-1', { afterSeq: 0, limit: 10, order: 'ascending' }), []);
+});
+
+test('text, image and mixed recall use the same encrypted online and offline delivery path', async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  const a = await Client.open(h.url);
+  const b = await Client.open(h.url);
+  t.after(() => { a.close(); b.close(); });
+  await a.auth('token-a', 'dev-a');
+  await b.auth('token-b', 'dev-b');
+  const cipher = (client: Client, device: string, payload: object) => client.seal(h.fixtures.get(device)!, Buffer.from(JSON.stringify(payload))).toString('base64');
+  const content = (device: string, blob: string) => JSON.parse(h.fixtures.get(device)!.open(Buffer.from(blob, 'base64')).toString('utf8'));
+  const mediaIds = ['019adbbe-5100-7000-8000-000000000002', '019adbbe-5100-7000-8000-000000000003'];
+  for (const id of mediaIds) h.store.stageImage('conv-1', 'acc-a', { id, kind: 'image', width: 2000, height: 120, bytes: 500, mime: 'image/webp' });
+  const send = async (id: string, body: object) => {
+    a.send({ type: 'message.send', request_id: id, client_msg_id: id, conversation_id: 'conv-1', chat_type: 'cloud', ciphertext: cipher(a, 'dev-a', body) });
+    return a.next(frame => frame.type === 'message.ack' && frame.request_id === id, id);
+  };
+  const text = await send('text', { text: 'old text' });
+  const image = await send('image', { text: '', media_id: mediaIds[0] });
+  const mixed = await send('mixed', { text: 'caption', media_id: mediaIds[1] });
+  await send('quote', { text: 'reply', reply_to: { reply_to_msg_id: image.seq } });
+  const received = await b.next(frame => frame.type === 'message.new' && frame.message.seq === mixed.seq, 'mixed media metadata');
+  assert.equal(content('dev-b', received.message.ciphertext).attachment.width, 2000);
+  const recall = (client: Client, device: string, id: string, seq: number) => client.send({ type: 'message.recall', request_id: id,
+    conversation_id: 'conv-1', seq, ciphertext: cipher(client, device, { action: 'recall', conversation_id: 'conv-1', seq }) });
+  recall(b, 'dev-b', 'foreign', text.seq);
+  assert.equal((await b.next(frame => frame.request_id === 'foreign', 'foreign recall')).code, 'recall_forbidden');
+  for (const target of [text, image, mixed]) {
+    const id = 'recall-' + target.seq;
+    recall(a, 'dev-a', id, target.seq);
+    assert.equal((await a.next(frame => frame.request_id === id, id)).type, 'message.recall.ack');
+    for (const [client, device] of [[a, 'dev-a'], [b, 'dev-b']] as const) {
+      const event = await client.next(frame => frame.type === 'message.new' && content(device, frame.message.ciphertext).system?.target_seq === target.seq, 'recall delivery');
+      assert.equal(content(device, event.message.ciphertext).system.kind, 'recall');
+    }
+  }
+  recall(a, 'dev-a', 'repeat', image.seq);
+  assert.equal((await a.next(frame => frame.request_id === 'repeat', 'repeat recall')).type, 'message.recall.ack');
+  const offline = await Client.open(h.url);
+  t.after(() => offline.close());
+  await offline.auth('token-b', 'dev-b2');
+  offline.send({ type: 'sync.request', request_id: 'reconnect', cursors: [] });
+  const sync = await offline.next(frame => frame.type === 'sync.response', 'offline recall');
+  const bodies = sync.messages.map((message: { ciphertext: string }) => content('dev-b2', message.ciphertext));
+  assert.equal(bodies.filter((body: { system?: { kind: string } }) => body.system?.kind === 'recall').length, 3);
+  assert.deepEqual(bodies.slice(0, 3), Array.from({ length: 3 }, () => ({ text: '', is_recalled: true })));
+  assert.equal(bodies[3].reply_recalled, true);
+  assert.equal(bodies[3].reply_to.reply_media, 'image');
+});
+
+test('failed non-friend send emits a private system message without informing the peer', async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  h.store.addConversation('private', ['acc-a', 'acc-b'], false);
+  const a = await Client.open(h.url);
+  const b = await Client.open(h.url);
+  t.after(() => { a.close(); b.close(); });
+  await a.auth('token-a', 'dev-a');
+  await b.auth('token-b', 'dev-b');
+  const fixture = h.fixtures.get('dev-a')!;
+  a.send({ type: 'message.send', request_id: 'blocked', client_msg_id: 'blocked', conversation_id: 'private', chat_type: 'cloud',
+    ciphertext: a.seal(fixture, Buffer.from(JSON.stringify({ text: 'should remain private' }))).toString('base64') });
+  assert.equal((await a.next(frame => frame.request_id === 'blocked', 'blocked send')).code, 'not_friends');
+  const notice = await a.next(frame => frame.type === 'message.new' && frame.message.conversation_id === 'private', 'sender-only message');
+  assert.deepEqual(JSON.parse(fixture.open(Buffer.from(notice.message.ciphertext, 'base64')).toString('utf8')), { text: '', system: { kind: 'not_friends' } });
+  b.send({ type: 'sync.request', request_id: 'private-sync', cursors: [{ conversation_id: 'private', after_seq: 0 }] });
+  const sync = await b.next(frame => frame.type === 'sync.response', 'peer has no notice');
+  assert.deepEqual(sync.messages, []);
+  assert.equal(sync.conversations.find((row: { conversation_id: string }) => row.conversation_id === 'private').last_seq, 0);
+  assert.equal(b.frames.some(frame => frame.type === 'message.new' && frame.message.conversation_id === 'private'), false);
+});
+
+test('offline acknowledgements advance batches through a later recall event', async (t) => {
+  const h = await harness(2);
+  t.after(() => h.close());
+  for (let i = 1; i <= 4; i++) await h.store.append({ conversationId: 'conv-1', senderAccountId: 'acc-a',
+    senderDeviceId: 'dev-a', clientMsgId: 'offline-' + i, chatType: 'cloud', body: 'text-' + i, now: NOW });
+  await h.store.recall({ conversationId: 'conv-1', senderAccountId: 'acc-a', senderDeviceId: 'dev-a', seq: 1, now: NOW });
+  const client = await Client.open(h.url);
+  t.after(() => client.close());
+  await client.auth('token-b', 'dev-b');
+  client.send({ type: 'sync.request', request_id: 'sync-batches', cursors: [] });
+  const all = [];
+  for (const expected of [1, 3, 5]) {
+    const page = await client.next(frame => frame.type === 'sync.response' && frame.messages[0]?.seq === expected, 'batch ' + expected);
+    all.push(...page.messages);
+    client.send({ type: 'sync.ack', message_ids: page.messages.map((message: { server_msg_id: string }) => message.server_msg_id) });
+  }
+  const key = h.fixtures.get('dev-b')!;
+  const decode = (row: { ciphertext: string }) => JSON.parse(key.open(Buffer.from(row.ciphertext, 'base64')).toString('utf8'));
+  assert.deepEqual(all.map(message => message.seq), [1, 2, 3, 4, 5]);
+  assert.deepEqual(decode(all[0]!), { text: '', is_recalled: true });
+  assert.deepEqual(decode(all[4]!).system, { kind: 'recall', target_seq: 1 });
 });
 
 test('an offline device receives missed messages through sync and stays ordered', async (t) => {
