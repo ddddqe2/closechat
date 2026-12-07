@@ -5,6 +5,8 @@
  * evaluation mistakes fail here instead of in CI. Run: node _bin/check-browser-fixture.mjs
  */
 import { chromium } from '../packages/api-server/node_modules/playwright/index.mjs';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 const page_html = `<!doctype html><meta charset="utf-8">
 <style>
@@ -203,6 +205,16 @@ check('viewer zoom scales inside a dialog', async page => {
   const after = (await full.boundingBox()).width;
   const style = await full.evaluate(image => image.getAttribute('style'));
   assert(after > before, 'zoom did not grow: before=' + before + ' after=' + after + ' ' + JSON.stringify({ ...inspect, style, after }));
+});
+
+const fixtureSource = readFileSync(fileURLToPath(new URL('../packages/api-server/tests/chat.browser-fixture.ts', import.meta.url)), 'utf8');
+const secrecy = fixtureSource.split("mark('transport secrecy');")[1]?.split("mark('history');")[0] ?? '';
+const responsePromise = secrecy.indexOf('const listResponse = desktop.waitForResponse(');
+const reloadTrigger = secrecy.indexOf('await desktop.reload();');
+const responseConsumed = secrecy.indexOf('await (await listResponse).text()');
+check('register list response before triggering reload', async () => {
+  assert(responsePromise >= 0 && reloadTrigger > responsePromise && responseConsumed > reloadTrigger,
+    'register waitForResponse without await, trigger reload, then await the response');
 });
 
 const browser = await chromium.launch({ channel: process.env.CLOSECHAT_BROWSER_CHANNEL ?? 'msedge' });

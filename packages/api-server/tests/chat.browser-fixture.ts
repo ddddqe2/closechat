@@ -271,8 +271,9 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   mark('transport secrecy');
   {
     // The list is the first place a plaintext preview or avatar could leak; check the raw JSON.
-    const listResponse = await desktop.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/conversations'
+    const listResponse = desktop.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/conversations'
       && response.request().method() === 'GET');
+    mark('transport secrecy: list response listener armed');
     await desktop.reload();
     const listJson = await (await listResponse).text();
     assert.equal(listJson.includes('data:image'), false, 'conversation list must not carry avatar data URLs');
