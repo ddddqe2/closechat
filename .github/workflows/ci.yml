@@ -49,6 +49,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @closechat/frontend run typecheck
+      - name: 后端编译产物
+        run: pnpm run build:server
       - name: 双入口构建
         run: |
           pnpm --filter @closechat/frontend run build:chat
@@ -57,13 +59,48 @@ jobs:
         run: |
           test -f packages/frontend/dist/index.html
           test -f packages/frontend/dist-admin/admin.html
-          du -sh packages/frontend/dist packages/frontend/dist-admin
+          test -f packages/api-server/dist/server.js
+          test -f packages/api-server/dist/admin-server.js
+          du -sh packages/frontend/dist packages/frontend/dist-admin packages/api-server/dist
       - uses: actions/upload-artifact@v4
         with:
           name: frontend-dist
           path: |
             packages/frontend/dist
             packages/frontend/dist-admin
+
+  package:
+    name: package
+    needs: frontend
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.24.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: 组装归档
+        run: pnpm run package -- --platform linux
+      - name: 归档只带编译产物
+        run: |
+          set -e
+          archive=$(ls release/closechat-*-linux.tar.gz)
+          tar -tzf "$archive" | sort > /tmp/archive.txt
+          grep -qx 'packages/api-server/dist/server.js' /tmp/archive.txt
+          grep -qx 'packages/api-server/dist/admin-server.js' /tmp/archive.txt
+          grep -qx 'start.sh' /tmp/archive.txt
+          if grep -q '^packages/api-server/src/' /tmp/archive.txt; then
+            echo '归档不得包含服务端源码'; exit 1
+          fi
+          mkdir -p /tmp/unpacked
+          tar -xzf "$archive" -C /tmp/unpacked
+          grep -q 'exec node packages/api-server/dist/server.js' /tmp/unpacked/start.sh
+          grep -q 'dist/admin-server.js' /tmp/unpacked/admin.sh
+          node --check /tmp/unpacked/packages/api-server/dist/server.js
 
   integration:
     name: integration

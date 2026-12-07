@@ -12,7 +12,7 @@ import { loadEnvironment } from './config.ts';
 import { API_BASE_PATH, EP } from '@closechat/shared/endpoints';
 import { projectAvatar as projectAvatarWire, projectConversation } from '@closechat/shared/projection';
 import { databaseSchema } from './schema.ts';
-import { readMySqlSchema } from './schema-cli.ts';
+import { readMySqlSchema } from './schema-reconcile.ts';
 import { isDeferredMessageColumn, isPendingChatMessageExtension, planSchema } from './schema-reconcile.ts';
 import { ChatGateway } from '@closechat/ws-server/src/gateway.ts';
 import { AdmissionLimiter, createAdmissionRedis } from './rate-limit.ts';

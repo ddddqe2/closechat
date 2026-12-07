@@ -3,6 +3,7 @@
  * Changes that require data migration are reported as blockers before any write.
  */
 import { createHash } from 'node:crypto';
+import type { PoolConnection } from 'mysql2/promise';
 import type { DatabaseClient } from './database.ts';
 import { chatMessageExtensionColumns, type TableDefinition } from './schema.ts';
 
@@ -141,4 +142,45 @@ export function isPendingChatMessageExtension(action: SchemaAction): boolean {
 
 export function planDigest(plans: unknown): string {
   return createHash('sha256').update(JSON.stringify(plans)).digest('hex');
+}
+
+export type Row = Record<string, string | number | null>;
+
+export async function readMySqlSchema(connection: Pick<PoolConnection, 'query'>, database: string): Promise<Snapshot> {
+  const query = async (sql: string) => (await connection.query(sql, [database]))[0] as Row[];
+  return collect(
+    await query("SELECT t.TABLE_NAME AS table_name,t.ENGINE AS engine,c.COLUMN_NAME AS column_name,c.COLUMN_TYPE AS column_type,c.IS_NULLABLE AS nullable FROM information_schema.TABLES t JOIN information_schema.COLUMNS c USING (TABLE_SCHEMA,TABLE_NAME) WHERE t.TABLE_SCHEMA=? AND t.TABLE_TYPE='BASE TABLE'"),
+    await query('SELECT TABLE_NAME AS table_name,INDEX_NAME AS index_name,COLUMN_NAME AS column_name,SEQ_IN_INDEX AS position,SUB_PART AS prefix_length,NON_UNIQUE AS non_unique FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? ORDER BY SEQ_IN_INDEX'),
+    await query('SELECT TABLE_NAME AS table_name,CONSTRAINT_NAME AS constraint_name FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA=?'),
+  );
+}
+
+export function collect(columns: Row[], indexes: Row[], constraints: Row[]): Snapshot {
+  const result: Snapshot = new Map();
+  for (const row of columns) {
+    const name = String(row.table_name);
+    const table = result.get(name) ?? { columns: new Map(), primary: [], uniques: [], indexes: new Map(), constraints: new Set(), ...(row.engine ? { engine: String(row.engine) } : {}) };
+    table.columns.set(String(row.column_name), { type: String(row.column_type), required: row.nullable === 'NO' });
+    result.set(name, table);
+  }
+  const groups = new Map<string, { table: string; name: string; cols: string[]; unique: boolean }>();
+  for (const row of indexes) {
+    const table = String(row.table_name);
+    const name = String(row.index_name);
+    const key = table + ':' + name;
+    const entry = groups.get(key) ?? { table, name, cols: [], unique: Number(row.non_unique) === 0 };
+    entry.cols.push(row.prefix_length != null || row.column_name == null ? '' : String(row.column_name));
+    groups.set(key, entry);
+  }
+  for (const { table, name, cols, unique } of groups.values()) {
+    const state = result.get(table);
+    if (!state) continue;
+    if (name === 'PRIMARY') state.primary = cols;
+    else {
+      state.indexes?.set(name, cols);
+      if (unique) state.uniques.push(cols);
+    }
+  }
+  for (const row of constraints) result.get(String(row.table_name))?.constraints.add(String(row.constraint_name));
+  return result;
 }

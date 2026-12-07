@@ -79,7 +79,8 @@ CI 在 `.github/workflows/ci.yml`，按包分闸门：`shared`、`api-server`、
 本地构建：
 
 ```powershell
-pnpm run package                        # 当前平台：构建前端 → 组装 → 归档
+pnpm run build:server                   # 只编译后端：源 → packages/api-server/dist
+pnpm run package                        # 当前平台：构建后端与前端 → 组装 → 归档
 pnpm run package -- --platform linux    # 指定平台（linux / macos / windows）
 pnpm run package -- --skip-build        # 复用已构建的前端产物
 ```
@@ -92,7 +93,7 @@ release/closechat-<版本>-<平台>.zip         windows
 
 归档根就是部署根，解压后直接得到：
 
-  packages/{shared,ws-server,api-server}/src    服务端源码
+  packages/api-server/dist                     聊天、管理、结构命令的已编译 JS
   packages/frontend/dist、dist-admin            已构建页面
   pnpm-workspace.yaml、pnpm-lock.yaml、.npmrc
   .env.example
@@ -101,6 +102,9 @@ release/closechat-<版本>-<平台>.zip         windows
 ```
 
 归档里不再套一层同版本目录：解压到部署目录即可直接启动，不会出现 `closechat-0.0.0-linux/closechat-0.0.0-linux` 这种多一层的路径。
+
+后端在打包时由 esbuild 编译为 ESM 包：`@closechat/shared` 与 `@closechat/ws-server` 内联进产物，
+npm 依赖（含原生 `argon2`、`sharp`）保持外部，由目标机安装。开发环境仍直接运行 TypeScript 源码。
 
 归档内不含 `node_modules`：`argon2` 与 `sharp` 是原生模块，必须按目标平台编译，所以归档按平台分开，
 首次启动脚本会在目标机上安装生产依赖。换平台请用对应归档，不要跨平台搬运。

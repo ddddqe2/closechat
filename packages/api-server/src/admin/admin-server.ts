@@ -13,7 +13,7 @@ import { mysqlPool, resolveDatabaseTargets } from '../database.ts';
 import { loadEnvironment, workspaceRoot } from '../config.ts';
 import { databaseSchema } from '../schema.ts';
 import { isPendingChatMessageExtension, planSchema } from '../schema-reconcile.ts';
-import { readMySqlSchema } from '../schema-cli.ts';
+import { readMySqlSchema } from '../schema-reconcile.ts';
 import { createAdmissionRedis, AdmissionLimiter } from '../rate-limit.ts';
 import { AdminStore } from './admin-store.ts';
 import { AuditStore } from './audit-store.ts';

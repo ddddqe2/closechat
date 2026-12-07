@@ -21,7 +21,11 @@
     "db:plan": "node packages/api-server/src/schema-cli.ts plan",
     "db:sync": "node packages/api-server/src/schema-cli.ts sync",
     "secrets:init": "node scripts/init-secrets.mjs",
+    "build:server": "node scripts/build-server.mjs",
     "package": "node scripts/package.mjs",
     "admin:reset-mfa": "node packages/api-server/src/admin/reset-mfa-cli.ts"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
   }
 }

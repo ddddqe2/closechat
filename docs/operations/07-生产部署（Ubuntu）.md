@@ -120,9 +120,9 @@ CLOSECHAT_REDIS_URL=redis://127.0.0.1:6379/0
 生产模式强制 HTTPS 公网地址与 Secure cookie；三套库都在本机回环，因此不需要 CA，也不接受把 `TLS=off` 用在非私有网段。
 
 ```bash
-pnpm --filter @closechat/frontend build
-node --env-file=.env packages/api-server/src/server.ts               # chat
-node --env-file=.env packages/api-server/src/admin/admin-server.ts  # admin
+pnpm run build:server                  # 编译后端到 packages/api-server/dist
+node --env-file=.env packages/api-server/dist/server.js               # chat
+node --env-file=.env packages/api-server/dist/admin-server.js         # admin
 ```
 
 用 systemd 托管时，两个 unit 分别指向上面两条命令，工作目录 `/opt/closechat`，`User=closechat`，

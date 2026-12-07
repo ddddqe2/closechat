@@ -2,6 +2,16 @@
 
 最新一轮写在最前，往下是更早的轮次，判据以最新一轮的证据为准。
 
+## 2026-12-08 后端编译产物与归档
+
+后端不再以散落的 TypeScript 源码运行。新增 `pnpm run build:server`：用 esbuild 把聊天进程、管理进程、结构命令与 MFA 重置命令编译成 ESM 包到 `packages/api-server/dist`。`@closechat/shared` 与 `@closechat/ws-server` 内联；npm 依赖（含原生 `argon2`、`sharp`）外置，由目标机安装。ESM 产物加了 `createRequire` 前导，内联的 CommonJS 依赖仍能 require 内置模块。
+
+顺带修掉打包后才暴露的耦合：`server.ts` 与 `admin-server.ts` 原先从 `schema-cli.ts` 导入元数据读取函数，打包后 CLI 的“直接运行”分支会被服务进程触发。读取函数与 `collect` 已移入 `schema-reconcile.ts`，CLI 只保留命令解析。
+
+归档只带 `dist`、前端产物、清单与启动脚本；启动脚本指向 `dist/server.js` 与 `dist/admin-server.js`；归档内根脚本改写为 dist 路径，依赖字段保持不变，保证 `pnpm install --prod --frozen-lockfile` 可用。CI 的 frontend 任务增加 `pnpm run build:server`。
+
+验证：离线套件 157 项通过；`pnpm run package` 生成 windows 与 linux 归档；windows 归档复制到临时目录后 `pnpm install --prod --frozen-lockfile` 成功，`node dist/server.js` 与 `dist/admin-server.js` 均执行到环境变量校验（临时目录无 `.env`，属预期失败），证明外部依赖解析正常。
+
 ## 2026-12-08 媒体下载开关进模板与模板纪律
 
 `CLOSECHAT_MEDIA_DOWNLOAD_MODE` 原先只出现在代码与存储文档，`.env.example` 里没有它，部署者只能反读代码补键；若补成空值，代码会静默落回 `direct`，漏写与写空表现一致。现在模板单独成段，写明两个允许取值与默认值，键值为 `direct`；`validateEnvironment` 拒绝缺失、空值与拼写错误，`tests/s0/workspace.test.ts` 增加对应断言。`pnpm run check:workspace` 与 `--local` 均通过。
@@ -25,6 +35,16 @@
 默认 S3 预签 GET，显式 relay 或直连失败时由同源接口中转密文。下载票据按设备密钥封包，浏览器校验并解密；封禁、撤回和受众鉴权覆盖两个入口。历史部署级密钥图片需显式轮换，无新增数据库结构。
 
 本地 MySQL/Redis 隔离 HTTP 集成 2 项通过，覆盖本地密文中转、封禁、撤回和旧图迁移。真实 S3 GET 与自动化浏览器分支本机未运行。没有改动活配置或执行历史数据迁移。流程见 [直连](docs/media/direct-download.md) 与 [中转](docs/media/ciphertext-relay.md)。
+
+## 2026-12-08 后端编译产物与归档
+
+参考分发项目的做法，后端不再以散落的 TypeScript 源码运行。新增 `pnpm run build:server`：用 esbuild 把聊天进程、管理进程、结构命令和 MFA 重置命令编译成 ESM 包到 `packages/api-server/dist`。`@closechat/shared` 与 `@closechat/ws-server` 内联；npm 依赖（含原生 `argon2`、`sharp`）外置，由目标机安装。ESM 产物加了 `createRequire` 前导，内联的 CommonJS 依赖仍能 require 内置模块。
+
+顺带修掉一个打包后才暴露的耦合：`server.ts` 与 `admin-server.ts` 原先从 `schema-cli.ts` 导入元数据读取函数，打包后 CLI 的“直接运行”分支会被服务进程触发。读取函数与 `collect` 已移入 `schema-reconcile.ts`，CLI 只保留命令解析。
+
+归档改为只带 `dist`、前端产物、清单与启动脚本；启动脚本指向 `dist/server.js` 与 `dist/admin-server.js`；根脚本在归档内改写为 dist 路径，依赖字段保持不变，保证 `pnpm install --prod --frozen-lockfile` 可用。CI 的 frontend 任务增加 `pnpm run build:server`。
+
+验证：离线套件 157 项通过；`pnpm run package` 生成 windows 与 linux 归档；把 windows 归档复制到临时目录后 `pnpm install --prod --frozen-lockfile` 成功，`node dist/server.js` 与 `dist/admin-server.js` 均启动到环境变量校验阶段（临时目录没有 `.env`，属预期失败），证明外部依赖解析正常。
 
 ## 2026-12-08 集成夹具自锁修复
 

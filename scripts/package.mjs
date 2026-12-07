@@ -50,21 +50,45 @@ const copy = (from, to) => {
   cpSync(source, join(releaseRoot, to), { recursive: true });
 };
 
-for (const file of ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml', '.npmrc', 'tsconfig.base.json', '.env.example']) {
-  copy(file, file);
+// 后端只发布编译产物：workspace 包已内联，npm 依赖由目标机安装。
+if (!flag('--skip-build')) {
+  console.log('[package] 构建后端');
+  const result = spawnSync(process.execPath, [join(root, 'scripts', 'build-server.mjs')], { cwd: root, stdio: 'inherit' });
+  if (result.status !== 0) throw new Error('后端构建失败');
+} else if (!existsSync(join(root, 'packages', 'api-server', 'dist', 'server.js'))) {
+  throw new Error('缺少后端产物：先运行 pnpm run build:server');
 }
-for (const dir of ['packages/shared', 'packages/ws-server', 'packages/api-server']) {
-  copy(dir + '/package.json', dir + '/package.json');
-  copy(dir + '/tsconfig.json', dir + '/tsconfig.json');
-  copy(dir + '/src', dir + '/src');
+
+const deployScripts = {
+  start: 'node packages/api-server/dist/server.js',
+  admin: 'node packages/api-server/dist/admin-server.js',
+  'secrets:init': 'node scripts/init-secrets.mjs',
+  'db:check': 'node packages/api-server/dist/schema-cli.js check',
+  'db:plan': 'node packages/api-server/dist/schema-cli.js plan',
+  'db:sync': 'node packages/api-server/dist/schema-cli.js sync',
+  'admin:reset-mfa': 'node packages/api-server/dist/reset-mfa-cli.js',
+};
+const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+manifest.scripts = deployScripts;
+writeFileSync(join(releaseRoot, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
+// Manifests keep their original dependency fields: pnpm --frozen-lockfile compares them
+// with the lockfile, so only scripts may be rewritten. Workspace packages ship as
+// manifests only; their code is already inside dist.
+for (const dir of ['shared', 'ws-server', 'api-server', 'frontend']) {
+  mkdirSync(join(releaseRoot, 'packages', dir), { recursive: true });
+  const manifest = JSON.parse(readFileSync(join(root, 'packages', dir, 'package.json'), 'utf8'));
+  if (dir === 'api-server') Object.assign(manifest, { scripts: deployScripts });
+  writeFileSync(join(releaseRoot, 'packages', dir, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
 }
-copy('packages/frontend/package.json', 'packages/frontend/package.json');
+copy('packages/api-server/dist', 'packages/api-server/dist');
 copy('packages/frontend/index.html', 'packages/frontend/index.html');
 copy('packages/frontend/admin.html', 'packages/frontend/admin.html');
 copy('packages/frontend/dist', 'packages/frontend/dist');
 copy('packages/frontend/dist-admin', 'packages/frontend/dist-admin');
-copy('scripts/init-secrets.mjs', 'scripts/init-secrets.mjs');
-copy('scripts/provision-databases.sql', 'scripts/provision-databases.sql');
+for (const file of ['pnpm-workspace.yaml', 'pnpm-lock.yaml', '.npmrc', '.env.example', 'scripts/init-secrets.mjs', 'scripts/provision-databases.sql']) {
+  mkdirSync(dirname(join(releaseRoot, file)), { recursive: true });
+  copy(file, file);
+}
 
 const common = [
   'set -e',
@@ -73,12 +97,12 @@ const common = [
   'if [ ! -d node_modules ]; then',
   '  if command -v pnpm >/dev/null 2>&1; then pnpm install --prod --frozen-lockfile; else npx -y pnpm@10 install --prod --frozen-lockfile; fi',
   'fi',
-  'exec node packages/api-server/src/server.ts',
+  'exec node packages/api-server/dist/server.js',
 ].join('\n');
 
 writeFileSync(join(releaseRoot, 'start.sh'), common + '\n', { mode: 0o755 });
 writeFileSync(join(releaseRoot, 'start.command'), common + '\n', { mode: 0o755 });
-writeFileSync(join(releaseRoot, 'admin.sh'), common.replace('src/server.ts', 'src/admin/admin-server.ts') + '\n', { mode: 0o755 });
+writeFileSync(join(releaseRoot, 'admin.sh'), common.replace('dist/server.js', 'dist/admin-server.js') + '\n', { mode: 0o755 });
 
 const windows = [
   '@echo off',
@@ -88,10 +112,10 @@ const windows = [
   'if not exist node_modules (',
   '  where pnpm >nul 2>nul && (call pnpm install --prod --frozen-lockfile) || (call npx -y pnpm@10 install --prod --frozen-lockfile)',
   ')',
-  'node packages\\api-server\\src\\server.ts',
+  'node packages\\api-server\\dist\\server.js',
 ].join('\r\n');
 writeFileSync(join(releaseRoot, 'start.cmd'), windows + '\r\n');
-writeFileSync(join(releaseRoot, 'admin.cmd'), windows.replace('src\\server.ts', 'src\\admin\\admin-server.ts') + '\r\n');
+writeFileSync(join(releaseRoot, 'admin.cmd'), windows.replace('dist\\server.js', 'dist\\admin-server.js') + '\r\n');
 
 writeFileSync(join(releaseRoot, 'README.txt'), [
   'CloseChat ' + version,
@@ -100,6 +124,7 @@ writeFileSync(join(releaseRoot, 'README.txt'), [
   '2. 启动聊天：start.sh（Linux）/ start.command（macOS）/ start.cmd（Windows）。',
   '3. 启动管理端：admin.sh / admin.cmd，独立端口。',
   '4. 首次启动会安装生产依赖；原生依赖按当前平台编译，换平台请用对应归档。',
+  '5. 后端已在构建时编译为 packages/api-server/dist，服务器上直接由 node 运行，不解释 TypeScript。',
   '',
 ].join('\n'));
 
