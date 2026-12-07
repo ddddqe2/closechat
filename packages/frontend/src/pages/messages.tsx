@@ -38,11 +38,13 @@ const useStyles = makeStyles({
   listHeader: { '@container conversation-list (max-width: 160px)': { '& > header': { paddingInline: '6px', gap: '2px', flexWrap: 'wrap' } } },
   listBody: { flexGrow: 1, overflowY: 'auto', overflowX: 'hidden', minHeight: 0 },
   row: {
+    position: 'relative',
     display: 'flex', alignItems: 'center', gap: '10px', width: '100%', textAlign: 'left',
     padding: '10px 14px', border: 'none', borderBottom: '1px solid ' + tokens.colorNeutralStroke3,
     background: 'transparent', color: 'inherit', cursor: 'pointer', minWidth: 0,
     ':hover': { backgroundColor: tokens.colorNeutralBackground2Hover },
-    '@container conversation-list (max-width: 160px)': { flexDirection: 'column', padding: '8px 3px', gap: '3px', boxSizing: 'border-box' },
+    // 窄轨道里改成头像在上、昵称在下；角标固定在右上角，不再被挤出可视区。
+    '@container conversation-list (max-width: 160px)': { flexDirection: 'column', alignItems: 'center', padding: '10px 3px 6px', gap: '4px', boxSizing: 'border-box' },
   },
   rowActive: { backgroundColor: tokens.colorNeutralBackground1Selected },
   rowAvatar: { border: 'none', background: 'none', padding: 0, display: 'flex', flexShrink: 0, cursor: 'pointer', borderRadius: tokens.borderRadiusCircular },
@@ -51,6 +53,9 @@ const useStyles = makeStyles({
   compactHidden: { '@container conversation-list (max-width: 160px)': { display: 'none' } },
   ellipsis: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
   rowMeta: { display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px', flexShrink: 0 },
+  rowMetaNarrow: { '@container conversation-list (max-width: 160px)': { position: 'absolute', top: '3px', insetInlineEnd: '3px', gap: 0 } },
+  rowMainNarrow: { '@container conversation-list (max-width: 160px)': { alignItems: 'center', width: '100%' } },
+  rowTitleNarrow: { '@container conversation-list (max-width: 160px)': { justifyContent: 'center', width: '100%' } },
 });
 
 function ConnectionStatus() {
@@ -125,8 +130,8 @@ export function MessagesPage({ conversationId }: { conversationId?: string }) {
                 onClick={(event) => { event.stopPropagation(); setListProfile(conversation.peer_username); }}>
                 <AvatarView name={conversation.peer_nickname || conversation.peer_username} src={conversation.peer_avatar} size={40} />
               </button>
-              <span className={styles.rowMain}>
-                <span className={styles.rowTitle}>
+              <span className={mergeClasses(styles.rowMain, styles.rowMainNarrow)}>
+                <span className={mergeClasses(styles.rowTitle, styles.rowTitleNarrow)}>
                   <Text weight="semibold" className={styles.ellipsis}>{conversation.peer_username}</Text>
                   {conversation.is_friend ? null : <Badge size="small" className={styles.compactHidden} appearance="outline" color="warning">非好友</Badge>}
                 </span>
@@ -134,9 +139,11 @@ export function MessagesPage({ conversationId }: { conversationId?: string }) {
                   {summaryOf(conversation, accountId)}
                 </Text>
               </span>
-              <span className={styles.rowMeta}>
+              <span className={mergeClasses(styles.rowMeta, styles.rowMetaNarrow)}>
                 <Text size={100} className={styles.compactHidden} style={{ color: tokens.colorNeutralForeground3 }}>{formatListTime(conversation.last_message_at)}</Text>
-                {conversation.unread > 0 ? <Badge size="small" appearance="filled">{conversation.unread > 99 ? '99+' : conversation.unread}</Badge> : null}
+                {conversation.unread > 0 ? <Badge size="small" appearance="filled" data-unread={conversation.unread} aria-label={'未读 ' + conversation.unread}>
+                  {conversation.unread > 99 ? '99+' : conversation.unread}
+                </Badge> : null}
               </span>
             </div>
           ))}

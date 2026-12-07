@@ -2,6 +2,18 @@
 
 最新一轮写在最前，往下是更早的轮次，判据以最新一轮的证据为准。
 
+## 2026-12-08 会话未读角标被窄轨道挤掉
+
+**没有删除功能，是布局挤坏。** 未读数据一直在：`conversationFor` 计算 `unread`，`markRead` 推进已读位，消息与已读都会推 `conversation.update`，网关用例“read position advances unread counts”一直通过。角标代码同样在：导航 `item.badge`、会话行 `conversation.unread > 0`。
+
+真正的原因是 2026-12-07 23:49–23:50 的 `8be21f7`（会话列表拖拽调整）与 `7fb7b77`（重构聊天渲染）：会话列表默认宽度改成 94px，并加了容器查询，宽度 ≤160px 时行内改竖排。结果昵称被裁断成“econd-5e0c1a5”，未读角标从行右上角掉到下方居中，看起来就像功能消失。960px 截图可复现。
+
+修复：会话行设为定位容器，窄轨道里角标绝对定位在右上角（`top:3px`、`insetInlineEnd:3px`），头像居中、昵称单行省略；导航角标补 `data-unread-total` 与可访问名。
+
+CI 为什么没发现：夹具此前完全没有任何未读断言；这次新增的断言最初也只比对文本，文本在 DOM 里照样存在，所以仍然通过。改为几何断言后才有意义——会话行角标必须宽高大于 8px、距行右边缘与上边缘不超过 8px；导航总数角标必须有可见宽度。顺带修掉夹具点击行中心会落到头像、打开资料卡而不是进入会话的问题，改为点昵称。
+
+验证：重建聊天产物后跑本机隔离集成，3/3 通过，含新增的未读几何断言与总数角标断言。
+
 ## 2026-12-08 后端编译产物与归档
 
 后端不再以散落的 TypeScript 源码运行。新增 `pnpm run build:server`：用 esbuild 把聊天进程、管理进程、结构命令与 MFA 重置命令编译成 ESM 包到 `packages/api-server/dist`。`@closechat/shared` 与 `@closechat/ws-server` 内联；npm 依赖（含原生 `argon2`、`sharp`）外置，由目标机安装。ESM 产物加了 `createRequire` 前导，内联的 CommonJS 依赖仍能 require 内置模块。

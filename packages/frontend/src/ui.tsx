@@ -308,7 +308,8 @@ export function AppShell({ section, unread, pendingRequests, account, onSignOut,
                 {item.icon}
                 <span className={collapsed ? styles.railText : undefined}>{item.label}</span>
               </span>
-              {item.badge ? <Badge size="small" appearance="filled" className={collapsed ? styles.railBadge : undefined}>{item.badge > 99 ? '99+' : item.badge}</Badge> : null}
+              {item.badge ? <Badge size="small" appearance="filled" data-unread-total={item.badge}
+                aria-label={'未读 ' + item.badge} className={collapsed ? styles.railBadge : undefined}>{item.badge > 99 ? '99+' : item.badge}</Badge> : null}
             </Link>
           ))}
         </nav>

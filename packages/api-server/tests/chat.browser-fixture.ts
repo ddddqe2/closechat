@@ -138,7 +138,8 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
     await submitLogin(page, user.name, password);
     await page.getByRole('button', { name: '稍后再说，先进入聊天' }).click();
     const name = users.find(entry => entry.id !== user.id)!.name;
-    await page.getByRole('region', { name: '会话列表' }).getByRole('button', { name, exact: true }).click();
+    // 窄轨道里行中心落在头像上，点头像会打开资料卡；点昵称才是进入会话。
+    await page.getByRole('region', { name: '会话列表' }).getByRole('button', { name, exact: true }).getByText(name, { exact: true }).click();
     await page.getByRole('textbox', { name: '输入消息' }).waitFor();
     return page;
   };
@@ -662,6 +663,42 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await mobile.getByRole('button', { name: '回到最新消息' }).waitFor({ state: 'hidden' });
 
   mark('footer');
+  mark('unread badges');
+  await mobile.setViewportSize({ width: 320, height: 780 });
+  await mobile.getByRole('button', { name: '返回' }).click();
+  await mobile.getByRole('region', { name: '会话列表' }).waitFor();
+  await mobile.setViewportSize({ width: 960, height: 780 });
+  for (const text of ['未读一', '未读二', '未读三']) {
+    await desktop.getByRole('textbox', { name: '输入消息' }).fill(text);
+    await desktop.getByRole('button', { name: '发送', exact: true }).click();
+    await desktopList.getByText(text, { exact: true }).waitFor();
+  }
+  const unreadRow = mobile.getByRole('region', { name: '会话列表' }).getByRole('button', { name: sender.name, exact: true });
+  // 文字存在不代表看得见：窄轨道曾把角标挤出可视区而夹具只断言文本。
+  const rowBadge = unreadRow.locator('[data-unread]');
+  await waitForNumber(async () => Number((await rowBadge.getAttribute('data-unread')) ?? 0), value => value === 3,
+    'conversation row reports the unread count');
+  const rowGeometry = await unreadRow.evaluate(row => {
+    const badge = row.querySelector('[data-unread]');
+    if (!badge) return null;
+    const outer = row.getBoundingClientRect();
+    const inner = badge.getBoundingClientRect();
+    return { width: inner.width, height: inner.height, right: outer.right - inner.right, top: inner.top - outer.top };
+  });
+  assert.ok(rowGeometry && rowGeometry.width > 8 && rowGeometry.height > 8, 'row badge has a visible box: ' + JSON.stringify(rowGeometry));
+  assert.ok(rowGeometry!.right <= 8 && rowGeometry!.top <= 8, 'row badge sits in the top-right corner: ' + JSON.stringify(rowGeometry));
+  const totalBadge = mobile.locator('[data-unread-total]');
+  await waitForNumber(async () => Number((await totalBadge.getAttribute('data-unread-total')) ?? 0), value => value === 3,
+    'messages tab reports the total unread count');
+  assert.ok((await totalBadge.boundingBox())!.width > 8, 'messages tab badge is visible');
+  if (process.env.CLOSECHAT_TEST_SCREENSHOTS) {
+    for (const width of [960, 390]) {
+      await mobile.setViewportSize({ width, height: 780 });
+      await mobile.screenshot({ path: '.local/unread-' + width + '.png' });
+    }
+    await mobile.setViewportSize({ width: 960, height: 780 });
+  }
+
   await fixture.pool.execute(
     "UPDATE friends SET status = 'removed' WHERE (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?)) OR (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?))",
     [sender.id, receiver.id, receiver.id, sender.id],
