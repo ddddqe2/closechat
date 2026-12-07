@@ -349,17 +349,32 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   const viewer = mobile.getByRole('dialog', { name: '聊天图片' });
   const full = viewer.getByAltText('聊天图片大图');
   await full.evaluate(image => (image as HTMLImageElement).decode());
-  const aspect = async () => {
+  const size = async () => {
     const box = await full.boundingBox();
-    return box && box.height ? box.width / box.height : Number.NaN;
+    return box ? { width: box.width, height: box.height } : { width: 0, height: 0 };
   };
+  // 加载完成与状态提交都是异步的；先等尺寸连续两次采样不变，再读取。
+  const settled = async () => {
+    let previous = await size();
+    for (let attempt = 0; attempt < 40; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      const current = await size();
+      if (Math.abs(current.width - previous.width) < 0.5 && Math.abs(current.height - previous.height) < 0.5) return current;
+      previous = current;
+    }
+    return previous;
+  };
+  const fitted = await settled();
+  // 缩放不改比例，只能以宽度变化为判据。
   await viewer.getByRole('button', { name: '放大', exact: true }).click();
-  await waitForNumber(async () => Math.abs((await aspect()) - 8),
-    distance => distance < 0.05, 'zoomed image keeps its aspect ratio');
-  const zoomedWidth = (await full.boundingBox())!.width;
+  await waitForNumber(async () => (await size()).width,
+    width => width > fitted.width + 1, 'zoom grows the image');
+  const zoomed = await settled();
+  assert.ok(zoomed.height > 0 && Math.abs(zoomed.width / zoomed.height - 8) < 0.05,
+    'zoomed size ' + zoomed.width + 'x' + zoomed.height);
   await viewer.getByRole('button', { name: '恢复适屏' }).click();
-  await waitForNumber(async () => (await full.boundingBox())?.width ?? 0,
-    width => width < zoomedWidth, 'reset fits the image back inside the viewport');
+  await waitForNumber(async () => (await size()).width,
+    width => Math.abs(width - fitted.width) < 2, 'reset restores the fitted width');
   await mobile.keyboard.press('Escape');
   for (const width of [320, 600, 960]) {
     await mobile.setViewportSize({ width, height: 780 });
