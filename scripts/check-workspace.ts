@@ -64,13 +64,32 @@ export function validateEnvironment(env: Record<string, string>, local = false):
   } catch { errors.push('Invalid Redis URL'); }
   if (!/^closechat:[a-zA-Z0-9:_-]*$/.test(read('REDIS_PREFIX'))) errors.push('Invalid Redis namespace');
 
-  // The product stores data in MySQL only, keeps secrets in .local/secrets.env and derives
-  // client paths from the workspace, so the template must not carry any of those knobs.
+  try {
+    const endpoint = new URL(read('S3_ENDPOINT'));
+    const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname);
+    if (!(endpoint.protocol === 'https:' || (loopback && endpoint.protocol === 'http:')) || endpoint.username
+      || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/') throw new Error();
+  } catch { errors.push('Expected an HTTPS S3 source endpoint, or HTTP on loopback, in CLOSECHAT_S3_ENDPOINT'); }
+  for (const key of ['S3_BASE_URL', 'S3_ACCESS_URL']) {
+    const value = read(key).trim();
+    if (!value) continue;
+    try {
+      const url = new URL(value);
+      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error();
+    } catch { errors.push('Expected an HTTP(S) public media origin or path in ' + key); }
+  }
+  const s3PathStyle = read('S3_FORCE_PATH_STYLE');
+  if (s3PathStyle && s3PathStyle !== '0' && s3PathStyle !== '1') errors.push('CLOSECHAT_S3_FORCE_PATH_STYLE must be 0 or 1');
+
+  // Keep deployment-specific locations and credentials out of the shipped example.
   if (!local) {
     for (const key of ['DB_CLIENT', 'DB_PG_HOST', 'DB_SQLITE_FILE', 'KEY_DB_CLIENT', 'AUDIT_DB_CLIENT', 'AUDIT_DSN', 'KEY_DIR', 'WEB_ROOT', 'ADMIN_WEB_ROOT']) {
       if (prefix + key in env) errors.push('Unsupported or machine-specific key in the example: ' + key);
     }
-    for (const key of ['DB_MYSQL_SCHEMA_USER', 'DB_MYSQL_SCHEMA_PASSWORD', 'DB_MYSQL_SSL_CA_FILE']) {
+    for (const key of ['S3_ACCESS_KEY', 'S3_SECRET_KEY', 'S3_READ_BACKENDS']) {
+      if ((prefix + key in env) && read(key) !== '') errors.push('The example must leave S3 credentials blank: ' + key);
+    }
+    for (const key of ['DATA_ROOT', 'S3_BUCKET', 'DB_MYSQL_SCHEMA_USER', 'DB_MYSQL_SCHEMA_PASSWORD', 'DB_MYSQL_SSL_CA_FILE']) {
       if ((prefix + key in env) && read(key) !== '') errors.push('Expected a blank template entry: ' + key);
     }
   }

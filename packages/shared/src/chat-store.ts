@@ -3,7 +3,7 @@
  * Stored messages carry plaintext bodies; sealing for a device happens at the edge.
  */
 import type { MessageHeader } from './crypto.ts';
-import type { ChatType, ConversationState } from './protocol.ts';
+import type { ChatType, ConversationState, MessageContent, SystemMessage } from './protocol.ts';
 
 export interface AppendInput {
   conversationId: string;
@@ -12,6 +12,8 @@ export interface AppendInput {
   clientMsgId: string;
   chatType: ChatType;
   body: string;
+  mediaId?: string;
+  replySeq?: number;
   now: number;
 }
 
@@ -29,10 +31,29 @@ export interface StoredMessage {
   sender_device_id: string;
   chat_type: ChatType;
   body: string;
+  content?: MessageContent;
+  audienceAccountId?: string;
+  /** System rows only: the sequence whose timeline slot they occupy. */
+  anchorSeq?: number;
   created_at: number;
 }
 
+export function messageContent(message: StoredMessage): MessageContent {
+  return message.content ?? { text: message.body };
+}
+
+export type RecallInput = Pick<AppendInput, 'conversationId' | 'senderAccountId' | 'senderDeviceId' | 'now'> & { seq: number };
+
+export type SystemMessageInput = Omit<RecallInput, 'seq'> & {
+  system: Exclude<SystemMessage, { kind: 'recall' }>;
+  audienceAccountId?: string;
+  operationId?: string;
+  /** Places the row at an existing message instead of at the moment it was written. */
+  anchorSeq?: number;
+};
+
 export interface HistoryQuery {
+  viewerId?: string;
   /** Return messages strictly after this sequence; used for catch-up. */
   afterSeq?: number;
   /** Return messages strictly before this sequence; used for paging backwards. */
@@ -62,12 +83,45 @@ export function resolveHistoryQuery(params: HistoryPageParams): HistoryQuery {
   return { limit: size, order: 'descending' };
 }
 
+export interface HistoryWindow {
+  messages: StoredMessage[];
+  hasOlder: boolean;
+  hasNewer: boolean;
+}
+
+export async function readHistoryWindow(
+  store: Pick<MessageStore, 'history'>, conversationId: string, query: HistoryQuery, lastSeq: number,
+  aroundSeq?: number,
+): Promise<HistoryWindow | null> {
+  if (aroundSeq !== undefined) {
+    const olderCount = Math.ceil(query.limit / 2);
+    const newerCount = query.limit - olderCount;
+    const viewer = query.viewerId ? { viewerId: query.viewerId } : {};
+    const [older, newer] = await Promise.all([
+      store.history(conversationId, { ...viewer, beforeSeq: aroundSeq + 1, limit: olderCount + 1, order: 'descending' }),
+      store.history(conversationId, { ...viewer, afterSeq: aroundSeq, limit: newerCount + 1, order: 'ascending' }),
+    ]);
+    if (older.at(-1)?.seq !== aroundSeq) return null;
+    return { messages: [...older.slice(-olderCount), ...newer.slice(0, newerCount)], hasOlder: older.length > olderCount, hasNewer: newer.length > newerCount };
+  }
+  const rows = await store.history(conversationId, { ...query, limit: query.limit + 1 });
+  const ascending = query.order === 'ascending';
+  const messages = ascending ? rows.slice(0, query.limit) : rows.slice(-query.limit);
+  return {
+    messages,
+    hasOlder: ascending ? (messages[0]?.seq ?? 1) > 1 : rows.length > query.limit,
+    hasNewer: ascending ? rows.length > query.limit : (messages.at(-1)?.seq ?? lastSeq) < lastSeq,
+  };
+}
+
 export interface MessageStore {
   participants(conversationId: string): Promise<string[]>;
   devicesOf(accountId: string): Promise<string[]>;
   friendsOf(accountId: string): Promise<Array<{ account_id: string; username: string; nickname: string; avatar: string | null; shares_presence: boolean }>>;
   pendingRequests(accountId: string): Promise<Array<{ account_id: string; username: string; nickname: string; avatar: string | null; shares_presence: boolean; requested_at: number }>>;
   append(input: AppendInput): Promise<AppendResult>;
+  recall(input: RecallInput): Promise<StoredMessage | null>;
+  appendSystem(input: SystemMessageInput): Promise<StoredMessage | null>;
   history(conversationId: string, query: HistoryQuery): Promise<StoredMessage[]>;
   conversationFor(accountId: string, conversationId: string): Promise<ConversationState | null>;
   listConversations(accountId: string): Promise<ConversationState[]>;

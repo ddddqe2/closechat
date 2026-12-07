@@ -33,6 +33,7 @@ const consumeScript = [
 const budgets = {
   registration: { global: 120, source: 12, pair: 5 },
   lookup: { global: 600, source: 60, pair: 20 },
+  mediaUpload: { global: 120, source: 24, pair: 12 },
   adminLogin: { global: 60, source: 10, pair: 5 },
 } as const;
 
@@ -73,6 +74,10 @@ export class AdmissionLimiter {
 
   lookup(remoteAddress: string, username: string): Promise<RateLimitDecision> {
     return this.consume('lookup', remoteAddress, username);
+  }
+
+  mediaUpload(remoteAddress: string, accountId: string): Promise<RateLimitDecision> {
+    return this.consume('mediaUpload', remoteAddress, accountId);
   }
 
   adminLogin(remoteAddress: string, username: string): Promise<RateLimitDecision> {

@@ -12,7 +12,7 @@ import { createServer } from 'node:http';
 import { mysqlPool, resolveDatabaseTargets } from '../database.ts';
 import { loadEnvironment, workspaceRoot } from '../config.ts';
 import { databaseSchema } from '../schema.ts';
-import { planSchema } from '../schema-reconcile.ts';
+import { isPendingChatMessageExtension, planSchema } from '../schema-reconcile.ts';
 import { readMySqlSchema } from '../schema-cli.ts';
 import { createAdmissionRedis, AdmissionLimiter } from '../rate-limit.ts';
 import { AdminStore } from './admin-store.ts';
@@ -55,14 +55,16 @@ async function main(): Promise<void> {
       const info = (rows as Array<{ name: string; version: string }>)[0];
       if (!info || info.name !== target.name) throw new Error('Unexpected database for ' + role);
       const plan = planSchema('mysql', databaseSchema[role], await readMySqlSchema(connection, target.name));
-      if (plan.actions.length || plan.blockers.length) throw new Error('Database schema requires review: ' + role + ' · run pnpm db:plan');
+      if (plan.actions.some(action => !isPendingChatMessageExtension(action)) || plan.blockers.length) {
+        throw new Error('Database schema requires review: ' + role + ' · run pnpm db:plan');
+      }
       checked.push(role + '=' + info.name + '@' + target.host + ':' + target.port);
       schemaVersion = info.version;
     } finally {
       connection.release();
     }
   }
-  log('db', '← 结构一致', { target: checked.join(' · '), version: schemaVersion });
+  log('db', '← 管理端所需结构一致', { target: checked.join(' · '), version: schemaVersion });
 
   const adminSecret = Buffer.from(readRequiredEnv('CLOSECHAT_ADMIN_SECRET'), 'base64url');
   if (adminSecret.length !== 32 || adminSecret.toString('base64url') !== readRequiredEnv('CLOSECHAT_ADMIN_SECRET')) {

@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { deliverOnPublicBase, LocalMediaStore, MediaStorage, S3MediaStore, type MediaStore } from '../../packages/api-server/src/media/storage.ts';
+
+const key = 'media/2026-12/42/019adbbe-5100-7000-8000-000000000042/original.enc';
+const previewKey = key.replace('original', 'preview');
+const bytes = Buffer.from('encrypted bytes');
+const digest = createHash('sha256').update(bytes).digest('hex');
+const s3 = { endpoint: 'https://cn-nb2.rains3.com', region: 'cn-nb2', forcePathStyle: true,
+  accessKeyId: 'fixture', secretAccessKey: 'fixture-only' };
+
+test('signed delivery swaps only the public host and bucket prefix', () => {
+  const signed = 'https://cn-nb2.rains3.com/eee111111/media/2026-12/42/id/original.enc?X-Amz-Signature=abc';
+  assert.equal(deliverOnPublicBase(signed, 'https://s3.geometryos.cn', 'eee111111'),
+    'https://s3.geometryos.cn/media/2026-12/42/id/original.enc?X-Amz-Signature=abc');
+  assert.equal(deliverOnPublicBase(signed, 'https://edge.example.com/eee111111', 'eee111111'),
+    'https://edge.example.com/eee111111/media/2026-12/42/id/original.enc?X-Amz-Signature=abc');
+  assert.equal(deliverOnPublicBase(signed, '', 'eee111111'), signed);
+  assert.equal(deliverOnPublicBase(signed, 'https://cn-nb2.rains3.com', 'eee111111'), signed);
+  assert.equal(deliverOnPublicBase(signed, 'ftp://s3.geometryos.cn', 'eee111111'), signed);
+});
+
+test('presigned PUT signs the source endpoint and delivers the custom domain', async () => {
+  const store = new S3MediaStore({ ...s3, bucket: 'eee111111', baseUrl: '', accessUrl: 'https://s3.geometryos.cn' });
+  const url = new URL(await store.presignPut(key, 128));
+  assert.equal(url.origin, 'https://s3.geometryos.cn');
+  assert.equal(url.pathname.startsWith('/eee111111/'), false);
+  assert.equal(url.searchParams.get('X-Amz-Signature')?.length, 64);
+  const pathStore = new S3MediaStore({ ...s3, bucket: 'eee111111', baseUrl: 'https://edge.example.com/eee111111', accessUrl: '' });
+  assert.equal(new URL(await pathStore.presignPut(key, 128)).pathname.startsWith('/eee111111/media/'), true);
+});
+
+function remote(id: string) {
+  const objects = new Map<string, Buffer>();
+  const control = { unavailable: false, failPreview: false, reads: 0, writes: 0 };
+  const store: MediaStore = {
+    id,
+    async probe() { if (control.unavailable) throw new Error('offline'); },
+    async put(objectKey, body) {
+      control.writes++;
+      if (control.unavailable || (control.failPreview && objectKey === previewKey)) throw new Error('offline');
+      objects.set(objectKey, body);
+    },
+    async get(objectKey) { control.reads++; return objects.get(objectKey) ?? null; },
+    async delete(objectKey) { objects.delete(objectKey); },
+  };
+  return { store, control, objects };
+}
+
+test('media keeps old positions after adding a bucket, rotating it and falling back on write', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'closechat-media-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const local = new LocalMediaStore(root);
+  const a = remote('bucket-a');
+  const b = remote('bucket-b');
+  assert.equal(await new MediaStorage(local).put([{ key, bytes }]), 'local');
+  const first = new MediaStorage(local, a.store);
+  await first.start();
+  t.after(() => first.close());
+  assert.equal(await first.put([{ key: previewKey, bytes }]), a.store.id);
+  const rotated = new MediaStorage(local, b.store, [a.store]);
+  await rotated.start();
+  t.after(() => rotated.close());
+  assert.deepEqual(await rotated.get('local', key, bytes.length, digest), bytes);
+  assert.deepEqual(await rotated.get(a.store.id, previewKey, bytes.length, digest), bytes);
+  assert.equal(b.control.reads, 0);
+  await assert.rejects(rotated.discard(a.store.id, [previewKey]), /read_only/);
+  b.control.failPreview = true;
+  const other = key.replace('000042', '000043');
+  const partial = [{ key: other, bytes }, { key: previewKey, bytes }];
+  assert.equal(await rotated.put(partial), 'local');
+  assert.equal(b.objects.has(other), false);
+  assert.deepEqual(await rotated.get('local', other, bytes.length, digest), bytes);
+});
+
+test('read-through verifies exact size and digest; local paths reject traversal and overwrites', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'closechat-media-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const local = new LocalMediaStore(root);
+  const bucket = remote('bucket');
+  const storage = new MediaStorage(local, bucket.store);
+  await assert.rejects(local.put('../private.enc', bytes), /invalid_media_key/);
+  await local.put(key, bytes);
+  await assert.rejects(local.put(key, Buffer.from('overwrite')), { code: 'EEXIST' });
+  await assert.rejects(local.get(key, 1), /media_size_mismatch/);
+  assert.deepEqual(await storage.get(bucket.store.id, key, bytes.length, digest), bytes);
+  await assert.rejects(storage.get('local', key, bytes.length, '0'.repeat(64)), /unavailable/);
+  await local.delete(key);
+  assert.equal(await storage.get('local', key, bytes.length, digest), null);
+});

@@ -9,6 +9,16 @@ export interface TableDefinition {
   constraints: readonly string[];
 }
 
+export const chatMessageExtensionColumns = {
+  content_format: 'TINYINT UNSIGNED NOT NULL DEFAULT 0',
+  recalled_at: 'DATETIME(3) NULL',
+  system_kind: 'VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL',
+  audience_account_id: 'BINARY(16) NULL',
+  reply_seq: 'BIGINT UNSIGNED NULL',
+  // 系统消息的落位锚点：它的显示位置跟着被锚定的那条消息，而投递顺序仍按自身 seq。
+  anchor_seq: 'BIGINT UNSIGNED NULL',
+};
+
 export const databaseSchema: Record<DatabaseRole, readonly TableDefinition[]> = {
   business: [
     { name: 'users', columns: {
@@ -123,6 +133,7 @@ export const databaseSchema: Record<DatabaseRole, readonly TableDefinition[]> = 
       chat_type: "ENUM('cloud', 'secret') NOT NULL DEFAULT 'cloud'",
       body_ciphertext: "MEDIUMBLOB NOT NULL",
       key_version: "SMALLINT UNSIGNED NOT NULL",
+      ...chatMessageExtensionColumns,
       created_at: "DATETIME(3) NOT NULL",
     }, constraints: [
       "PRIMARY KEY (conversation_id, seq)",
@@ -131,6 +142,22 @@ export const databaseSchema: Record<DatabaseRole, readonly TableDefinition[]> = 
       "KEY messages_created (conversation_id, created_at)",
       "CONSTRAINT messages_conversation_fk FOREIGN KEY (conversation_id) REFERENCES conversations (conversation_id)",
       "CONSTRAINT messages_sender_fk FOREIGN KEY (sender_account_id) REFERENCES users (account_id)",
+    ] },
+    { name: 'media_objects', columns: {
+      media_id: 'BINARY(16) NOT NULL',
+      conversation_id: 'BINARY(16) NOT NULL',
+      owner_id: 'BINARY(16) NOT NULL',
+      message_seq: 'BIGINT UNSIGNED NULL',
+      backend_id: 'VARCHAR(67) CHARACTER SET ascii COLLATE ascii_bin NOT NULL',
+      key_prefix: 'VARCHAR(120) CHARACTER SET ascii COLLATE ascii_bin NOT NULL',
+      descriptor: 'JSON NOT NULL',
+      expires_at: 'DATETIME(3) NOT NULL',
+    }, constraints: [
+      'PRIMARY KEY (media_id)',
+      'KEY media_unpublished (message_seq, expires_at)',
+      'CONSTRAINT media_owner_fk FOREIGN KEY (owner_id) REFERENCES users (account_id)',
+      'CONSTRAINT media_conversation_fk FOREIGN KEY (conversation_id) REFERENCES conversations (conversation_id)',
+      'CONSTRAINT media_message_fk FOREIGN KEY (conversation_id, message_seq) REFERENCES messages (conversation_id, seq)',
     ] },
     { name: 'message_deliveries', columns: {
       device_id: "BINARY(16) NOT NULL",

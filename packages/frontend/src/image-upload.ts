@@ -1,0 +1,83 @@
+/*
+ * 浏览器先把图片编码成 WebP，再用每张图片独立的 AES-256-GCM 密钥加密。
+ * S3 模式直接 PUT 到预签地址，本地模式 PUT 到同源媒体端点；服务端只验证密文大小与摘要。
+ */
+import { api, type ImageUploadTicket } from './api.ts';
+import type { ImageAttachment } from '@closechat/shared/protocol';
+
+const maxPixels = 24_000_000;
+const maxInputBytes = 10 * 1024 * 1024;
+const envelopeHeader = 1 + 12 + 16;
+
+async function encode(bitmap: ImageBitmap, max: number, quality: number): Promise<{ blob: Blob; width: number; height: number }> {
+  const scale = Math.min(1, max / Math.max(bitmap.width, bitmap.height));
+  const width = Math.max(1, Math.round(bitmap.width * scale));
+  const height = Math.max(1, Math.round(bitmap.height * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('image_canvas_unavailable');
+  context.drawImage(bitmap, 0, 0, width, height);
+  const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/webp', quality));
+  if (!blob || blob.type !== 'image/webp') throw new Error('image_webp_unavailable');
+  return { blob, width, height };
+}
+
+function bytesOf(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as unknown as BufferSource));
+  return [...digest].map(value => value.toString(16).padStart(2, '0')).join('');
+}
+
+async function encrypt(keyBase64: string, objectKey: string, plaintext: ArrayBuffer): Promise<{ envelope: Blob; sha256: string }> {
+  const raw = bytesOf(keyBase64);
+  const key = await crypto.subtle.importKey('raw', raw as unknown as BufferSource, { name: 'AES-GCM' }, false, ['encrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = new Uint8Array(await crypto.subtle.encrypt({
+    name: 'AES-GCM', iv, tagLength: 128, additionalData: new Uint8Array([1, ...new TextEncoder().encode(objectKey)]) as unknown as BufferSource,
+  }, key, plaintext));
+  const payload = encrypted.slice(0, -16);
+  const tag = encrypted.slice(-16);
+  const envelope = new Uint8Array(1 + 12 + 16 + payload.length);
+  envelope[0] = 1;
+  envelope.set(iv, 1);
+  envelope.set(tag, 13);
+  envelope.set(payload, 29);
+  return { envelope: new Blob([envelope], { type: 'application/octet-stream' }), sha256: await sha256Hex(envelope) };
+}
+
+export async function prepareAndUploadImage(conversationId: string, file: File): Promise<ImageAttachment> {
+  if (file.size > maxInputBytes) throw new Error('图片过大，请选择 10 MiB 以内的图片');
+  const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' }).catch(() => null);
+  if (!bitmap || bitmap.width * bitmap.height > maxPixels) {
+    bitmap?.close();
+    throw new Error('图片无法识别或尺寸过大');
+  }
+  try {
+    const original = await encode(bitmap, 2560, 0.87);
+    const preview = await encode(bitmap, 512, 0.76);
+    const ticket: ImageUploadTicket = await api.initImage(conversationId, {
+      width: original.width, height: original.height,
+      original: { size: original.blob.size + envelopeHeader },
+      preview: { size: preview.blob.size + envelopeHeader },
+    });
+    const [sealedOriginal, sealedPreview] = await Promise.all([
+      encrypt(ticket.key, ticket.key_prefix + '/original.enc', await original.blob.arrayBuffer()),
+      encrypt(ticket.key, ticket.key_prefix + '/preview.enc', await preview.blob.arrayBuffer()),
+    ]);
+    await Promise.all([
+      api.uploadImagePart(ticket, 'original', sealedOriginal.envelope),
+      api.uploadImagePart(ticket, 'preview', sealedPreview.envelope),
+    ]);
+    return await api.completeImage(ticket.media_id, { original: sealedOriginal.sha256, preview: sealedPreview.sha256 });
+  } finally {
+    bitmap.close();
+  }
+}

@@ -7,8 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 
 import { resolveDatabaseTargets } from '../src/database.ts';
-import { databaseSchema } from '../src/schema.ts';
-import { planSchema } from '../src/schema-reconcile.ts';
+import { chatMessageExtensionColumns, databaseSchema } from '../src/schema.ts';
+import { isPendingChatMessageExtension, planSchema } from '../src/schema-reconcile.ts';
 import type { TableDefinition } from '../src/schema.ts';
 
 
@@ -27,6 +27,15 @@ test('schema ownership stays separate across renderers', () => {
       assert.match(action.sql, /^CREATE (?:TABLE|(?:UNIQUE )?INDEX) /);
     }
   }
+});
+
+test('the legacy runtime permits only the named additive media upgrade', () => {
+  for (const column of Object.keys(chatMessageExtensionColumns)) {
+    assert.equal(isPendingChatMessageExtension({ table: 'messages', sql: 'ALTER TABLE `messages` ADD COLUMN `' + column + '` NULL' }), true);
+  }
+  assert.equal(isPendingChatMessageExtension({ table: 'messages', sql: 'CREATE TABLE IF NOT EXISTS messages' }), false);
+  assert.equal(isPendingChatMessageExtension({ table: 'media_objects', sql: 'CREATE TABLE IF NOT EXISTS media_objects' }), true);
+  assert.equal(isPendingChatMessageExtension({ table: 'media_objects', sql: 'ALTER TABLE media_objects DROP COLUMN descriptor' }), false);
 });
 
 test('incremental planner keeps existing rows and flags unsafe additions', () => {

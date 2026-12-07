@@ -22,6 +22,7 @@ import { HandshakeFailure } from './handshake.ts';
 import type { DeviceHandshake } from './handshake.ts';
 import type { AdmissionLimiter } from './rate-limit.ts';
 import type { DevPage } from './dev-page.ts';
+import { log } from './log.ts';
 
 export interface ChatApiDependencies {
   pool: Pick<Pool, 'getConnection'>;
@@ -34,6 +35,7 @@ export interface ChatApiDependencies {
   authenticate?: (ctx: Koa.Context) => AccessClaims | null | Promise<AccessClaims | null>;
   profileRead?: (ctx: Koa.Context, viewerId: string | null, username: string) => Promise<void>;
   social?: (ctx: Koa.Context, claims: AccessClaims) => Promise<boolean>;
+  media?: (ctx: Koa.Context, claims: AccessClaims, path: string) => Promise<boolean>;
   adminPath?: string;
   wsPath?: string;
   webRoot?: string;
@@ -98,6 +100,8 @@ export function createChatApi(dependencies: ChatApiDependencies): Koa {
         writeError(ctx, 413, 'body_too_large', 'Request body is too large');
         return;
       }
+      const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : 'unhandled';
+      log('http', '请求失败', { request: String(ctx.state.requestId), code });
       writeError(ctx, 503, 'service_unavailable', 'The service is temporarily unavailable');
     }
   });
@@ -143,6 +147,13 @@ export function createChatApi(dependencies: ChatApiDependencies): Koa {
           if (await send(ctx, 'index.html', { root: webRoot })) return;
         }
       }
+    }
+    if (pathWithin(path, EP.media.root) && dependencies.media && dependencies.authenticate) {
+      const claims = await dependencies.authenticate(ctx);
+      if (!claims) { writeError(ctx, 401, 'auth_required', 'Authentication required'); return; }
+      if (await dependencies.media(ctx, claims, path)) return;
+      writeError(ctx, 404, 'not_found', 'Not found');
+      return;
     }
     if (ctx.method === 'POST' || (ctx.method === 'PATCH' && path === EP.profile.self)) {
       const requestBytes = Number(ctx.get('content-length') || 0);

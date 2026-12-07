@@ -12,6 +12,10 @@ export const localDirectory = resolve(repositoryRoot, '.local');
 export const secretsFile = resolve(localDirectory, 'secrets.env');
 export const bootstrapFile = resolve(localDirectory, 'admin-bootstrap.txt');
 
+export function mediaDataRoot(value?: string, root = repositoryRoot): string {
+  return resolve(root, value?.trim() || '.local/data');
+}
+
 export function defaultSigningKey(root = repositoryRoot): string {
   return resolve(root, '.local', 'keys', 'server-rsa.pem');
 }

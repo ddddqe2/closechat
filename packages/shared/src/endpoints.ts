@@ -29,6 +29,14 @@ export const EP = {
     reject: API_BASE_PATH + '/friends/reject',
     remove: API_BASE_PATH + '/friends/remove',
   },
+  media: {
+    root: API_BASE_PATH + '/media',
+    upload: (conversationId: string) => API_BASE_PATH + '/media/uploads/' + encodeURIComponent(conversationId),
+    uploadInit: (conversationId: string) => API_BASE_PATH + '/media/uploads/' + encodeURIComponent(conversationId) + '/init',
+    uploadPart: (mediaId: string, variant: 'preview' | 'original') => API_BASE_PATH + '/media/uploads/' + encodeURIComponent(mediaId) + '/' + variant,
+    uploadComplete: (mediaId: string) => API_BASE_PATH + '/media/uploads/' + encodeURIComponent(mediaId) + '/complete',
+    object: (mediaId: string, variant: 'preview' | 'original') => API_BASE_PATH + '/media/' + encodeURIComponent(mediaId) + '/' + variant,
+  },
   conversations: {
     list: API_BASE_PATH + '/conversations',
     open: API_BASE_PATH + '/conversations',

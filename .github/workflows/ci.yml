@@ -67,6 +67,7 @@ jobs:
 
   integration:
     name: integration
+    needs: frontend
     runs-on: ubuntu-24.04
     services:
       mysql:
@@ -122,6 +123,8 @@ jobs:
           --health-retries=12
     env:
       CLOSECHAT_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+      CLOSECHAT_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+      CLOSECHAT_TEST_BROWSER: '1'
       CLOSECHAT_TEST_DATABASE_URL: mysql://fixture:closechat-ci-only@127.0.0.1:3306/closechat_test
       CLOSECHAT_TEST_KEY_DATABASE_URL: mysql://fixture:closechat-keys-ci-only@127.0.0.1:3308/closechat_keys_test
       CLOSECHAT_TEST_AUDIT_DATABASE_URL: mysql://fixture:closechat-audit-ci-only@127.0.0.1:3307/closechat_audit_test
@@ -135,4 +138,31 @@ jobs:
           node-version: '24'
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: packages/frontend
+      - run: pnpm --filter @closechat/api-server exec playwright install --with-deps chromium
+      - name: 隔离 S3 夹具
+        env:
+          AWS_ACCESS_KEY_ID: closechat-ci
+          AWS_SECRET_ACCESS_KEY: closechat-fixture-only
+          AWS_DEFAULT_REGION: us-east-1
+        run: |
+          docker run --detach --rm --name closechat-ci-s3 --publish 127.0.0.1:9000:9000 \
+            --env MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" --env MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
+            minio/minio:RELEASE.2025-04-22T22-12-26Z server /data
+          curl --fail --silent --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:9000/minio/health/ready
+          aws --endpoint-url "$CLOSECHAT_TEST_S3_ENDPOINT" s3api create-bucket --bucket closechat-ci-primary
+          aws --endpoint-url "$CLOSECHAT_TEST_S3_ENDPOINT" s3api create-bucket --bucket closechat-ci-rotation
+          for bucket in closechat-ci-primary closechat-ci-rotation; do
+            aws --endpoint-url "$CLOSECHAT_TEST_S3_ENDPOINT" s3api put-bucket-cors --bucket "$bucket" \
+              --cors-configuration '{"CORSRules":[{"AllowedOrigins":["*"],"AllowedMethods":["PUT","GET","HEAD"],"AllowedHeaders":["*"],"ExposeHeaders":["ETag"]}]}'
+          done
       - run: pnpm run test:integration
+      - name: 清理 S3 夹具
+        if: always()
+        run: |
+          if docker container inspect closechat-ci-s3 >/dev/null 2>&1; then
+            docker stop closechat-ci-s3
+          fi

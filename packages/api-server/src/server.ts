@@ -5,13 +5,15 @@
 import { readFileSync } from 'node:fs';
 import { secretsFile, signingKeyFile } from './local-paths.ts';
 import { once } from 'node:events';
-import type { HistoryQuery } from '@closechat/shared/chat-store';
+import { messageContent, type StoredMessage } from '@closechat/shared/chat-store';
+import { ChatImages } from './media/images.ts';
+import { createMediaStorage } from './media/storage.ts';
 import { mysqlPool, resolveDatabaseTargets } from './database.ts';
 import { loadEnvironment } from './config.ts';
 import { API_BASE_PATH, EP } from '@closechat/shared/endpoints';
 import { databaseSchema } from './schema.ts';
 import { readMySqlSchema } from './schema-cli.ts';
-import { planSchema } from './schema-reconcile.ts';
+import { isPendingChatMessageExtension, planSchema } from './schema-reconcile.ts';
 import { ChatGateway } from '@closechat/ws-server/src/gateway.ts';
 import { AdmissionLimiter, createAdmissionRedis } from './rate-limit.ts';
 import { createChatIngress } from './http.ts';
@@ -28,8 +30,8 @@ import { log } from './log.ts';
 import { join } from 'node:path';
 import { originFor, hostForUrl, readListenerConfig, readRequiredEnv } from './listener.ts';
 
-const sealForWire = (store: MySqlChatStore, deviceId: string, body: string): Promise<string> =>
-  store.sealForDevice(deviceId, Buffer.from(JSON.stringify({ text: body }), 'utf8'));
+const sealForWire = (store: MySqlChatStore, deviceId: string, message: StoredMessage): Promise<string> =>
+  store.sealForDevice(deviceId, Buffer.from(JSON.stringify(messageContent(message)), 'utf8'));
 
 async function main(): Promise<void> {
   loadEnvironment();
@@ -56,6 +58,7 @@ async function main(): Promise<void> {
   const presence = new RedisPresence(redis, readRequiredEnv('CLOSECHAT_REDIS_PREFIX'));
   const verifyCredentials = await createCredentialVerifier(business);
   const handshake = new DeviceHandshake(loadServerKeys(readFileSync(signingKeyFile(process.env.CLOSECHAT_RSA_KEY_FILE), 'utf8')), store);
+  const media = new ChatImages(business, store, createMediaStorage(process.env), limiter, readRequiredEnv('CLOSECHAT_MESSAGE_KEY'));
   const gateway = new ChatGateway({
     store, keys: store, presence,
     auth: {
@@ -74,23 +77,28 @@ async function main(): Promise<void> {
       lookupLimit: (address, username) => limiter.lookup(address, username),
       renameLimit: (accountId, consume) => limiter.usernameChange(accountId, consume),
       presence: accountIds => presence.statusOfMany(accountIds),
-      events: { toAccount: (accountId, frame) => gateway.emit(accountId, frame) },
-      history: async (conversationId: string, query: HistoryQuery, deviceId: string) => {
-        const messages = await store.history(conversationId, query);
-        return Promise.all(messages.map(async message => ({
-          seq: message.seq,
-          ciphertext: await sealForWire(store, deviceId, message.body),
-          sender: message.sender_account_id,
-          at: message.created_at,
-        })));
-      },
+      events: { toAccount: (accountId, frame) => gateway.emit(accountId, frame), publishMessage: message => gateway.publishCommitted(message).catch(() => { log('ws', '系统消息已入队，等待设备同步'); }) },
+      history: (messages, deviceId) => Promise.all(messages.map(async message => ({
+        seq: message.seq,
+        ciphertext: await sealForWire(store, deviceId, message),
+        sender: message.sender_account_id,
+        at: message.created_at,
+        ...(message.anchorSeq === undefined ? {} : { anchor_seq: message.anchorSeq }),
+      }))),
     };
+  let mediaReady = false;
   const ingress = createChatIngress({
     pool: business, registrationLimiter: limiter, sessions, sessionPorts: store,
     verifyCredentials,
     ensureDevice: (accountId, deviceId, label) => store.ensureDevice(accountId, deviceId, label),
     handshake,
     social: (ctx, claims) => handleSocial(ctx, social, claims),
+    media: (ctx, claims, path) => {
+      if (mediaReady) return media.handle(ctx, claims, path);
+      ctx.status = 503;
+      ctx.body = { code: 'message_upgrade_pending', message: 'Media schema upgrade pending', data: null, request_id: ctx.state.requestId };
+      return Promise.resolve(true);
+    },
     profileRead: (ctx, viewerId, username) => handleProfileRead(ctx, social, viewerId, username),
     authenticate: async (ctx) => {
       const header = ctx.get('authorization') ?? '';
@@ -125,6 +133,7 @@ async function main(): Promise<void> {
       redis.disconnect();
       await devPage.current?.close().catch(() => undefined);
       await gateway.close();
+      await media.close();
       await listener;
       await Promise.allSettled([business.end(), keys.end()]);
     })();
@@ -145,16 +154,22 @@ async function main(): Promise<void> {
         const info = (rows as Array<{ name: string; version: string }>)[0];
         if (!info || info.name !== target.name) throw new Error('Unexpected database for ' + role);
         const plan = planSchema('mysql', databaseSchema[role], await readMySqlSchema(connection, target.name));
-        if (plan.actions.length || plan.blockers.length) throw new Error('Database schema requires review: ' + role + ' · run pnpm db:plan');
+        const pendingExtension = role === 'business' && plan.actions.length > 0 && plan.actions.every(isPendingChatMessageExtension);
+        if (plan.blockers.length || (plan.actions.length && !pendingExtension)) throw new Error('Database schema requires review: ' + role + ' · run pnpm db:plan');
+        if (role === 'business') {
+          mediaReady = !pendingExtension;
+          store.setMessageExtensionReady(mediaReady);
+        }
         checked.push(role + '=' + info.name + '@' + target.host + ':' + target.port);
         schemaVersion = info.version;
       } finally {
         connection.release();
       }
     }
-    log('db', '← 结构一致', { target: checked.join(' · '), version: schemaVersion });
+    log('db', mediaReady ? '← 结构一致' : '旧版消息结构可用，新增功能待 pnpm db:plan 与 db:sync', { target: checked.join(' · '), version: schemaVersion });
     await redis.connect();
     await redis.ping();
+    if (mediaReady) await media.start();
     log('redis', '← 连接正常', { address: new URL(readRequiredEnv('CLOSECHAT_REDIS_URL')).host });
     if (stopping) return;
     await once(ingress.listen(listenPort, host), 'listening');

@@ -5,9 +5,9 @@
  * are decrypted server side because this service is semi-end-to-end by design.
  */
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
-import type { Pool } from 'mysql2/promise';
-import type { ConversationState } from '@closechat/shared/protocol';
-import type { AppendInput, AppendResult, DeviceKeyStore, HistoryQuery, MessageStore, StoredMessage } from '@closechat/shared/chat-store';
+import type { Pool, PoolConnection } from 'mysql2/promise';
+import { messageSummary, type ConversationState, type ImageAttachment, type MessageContent } from '@closechat/shared/protocol';
+import type { AppendInput, AppendResult, DeviceKeyStore, HistoryQuery, MessageStore, RecallInput, StoredMessage, SystemMessageInput } from '@closechat/shared/chat-store';
 import type { SessionPorts } from './session.ts';
 import { decodePlaintext, encodePlaintext, openMessage, sealMessage } from '@closechat/shared/crypto';
 
@@ -34,7 +34,10 @@ function open(key: Buffer, sealed: Buffer): Buffer {
 
 const messageColumns = `BIN_TO_UUID(m.conversation_id) AS conversation_id, m.seq, BIN_TO_UUID(m.message_id) AS message_id,
   BIN_TO_UUID(m.sender_account_id) AS sender_account_id, BIN_TO_UUID(m.sender_device_id) AS sender_device_id,
-  m.chat_type, m.body_ciphertext, m.created_at`;
+  m.chat_type, m.body_ciphertext, UNIX_TIMESTAMP(m.created_at) * 1000 AS created_at_ms`;
+
+const extensionColumns = `m.content_format, m.system_kind, m.recalled_at, m.anchor_seq, BIN_TO_UUID(m.audience_account_id) AS audience_account_id,
+  (SELECT replied.recalled_at FROM messages replied WHERE replied.conversation_id = m.conversation_id AND replied.seq = m.reply_seq) AS reply_recalled_at`;
 
 /** A rotated refresh token stays usable this long, so concurrent pages cannot log each other out. */
 const refreshGraceMs = 60_000;
@@ -47,6 +50,16 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
   private readonly business: Pool;
 
   private readonly keys: Pool;
+
+  private extensionReady = true;
+
+  setMessageExtensionReady(ready: boolean): void {
+    this.extensionReady = ready;
+  }
+
+  private get selectedMessageColumns(): string {
+    return this.extensionReady ? messageColumns + ', ' + extensionColumns : messageColumns;
+  }
 
   constructor(business: Pool, keys: Pool, messageKey: string, kekKey: string) {
     this.business = business;
@@ -106,110 +119,220 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
 
   async append(input: AppendInput): Promise<AppendResult> {
     if (input.chatType === 'secret') throw new Error('secret_unsupported');
+    if (!this.extensionReady && (input.replySeq !== undefined || input.mediaId)) throw new Error('message_upgrade_pending');
     const connection = await this.business.getConnection();
     try {
       await connection.beginTransaction();
-      const [membership] = await connection.execute(
-        'SELECT 1 AS member FROM conversation_members WHERE conversation_id = UUID_TO_BIN(?) AND account_id = UUID_TO_BIN(?)',
-        [input.conversationId, input.senderAccountId],
-      );
-      if (!(membership as unknown[]).length) throw new Error('not_a_member');
+      await this.lockConversation(connection, input);
       const existing = await this.findByClientId(connection, input.senderDeviceId, input.clientMsgId);
       if (existing) {
-        await connection.rollback();
+        const previous = this.readContent(existing);
+        if (existing.conversation_id !== input.conversationId || existing.sender_account_id !== input.senderAccountId
+          || previous.text !== input.body || previous.attachment?.id !== input.mediaId || previous.reply_to?.reply_to_msg_id !== input.replySeq) {
+          throw new Error('duplicate_conflict');
+        }
+        await connection.commit();
         return { duplicate: true, stored: this.mapStored(existing) };
       }
-      const [seqRows] = await connection.execute(
-        'UPDATE conversations SET seq = LAST_INSERT_ID(seq + 1) WHERE conversation_id = UUID_TO_BIN(?)',
-        [input.conversationId],
-      );
-      const affected = (seqRows as { affectedRows: number }).affectedRows;
-      if (affected !== 1) throw new Error('conversation_missing');
-      const [nextRows] = await connection.query('SELECT LAST_INSERT_ID() AS next_seq');
-      const seq = Number((nextRows as Array<{ next_seq: number }>)[0]!.next_seq);
-      const messageId = randomUUID();
-      await connection.execute(
-        'INSERT INTO messages (conversation_id, seq, message_id, sender_account_id, sender_device_id, client_msg_id, chat_type, body_ciphertext, key_version, created_at) VALUES (UUID_TO_BIN(?), ?, UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?, ?, ?, 1, FROM_UNIXTIME(? / 1000))',
-        [input.conversationId, seq, messageId, input.senderAccountId, input.senderDeviceId, input.clientMsgId, input.chatType, seal(this.bodyKey, Buffer.from(input.body, 'utf8')), input.now],
-      );
-      await connection.execute(
-        'INSERT INTO message_deliveries (device_id, conversation_id, seq) SELECT d.device_id, m.conversation_id, ? FROM conversation_members m JOIN devices d ON d.account_id = m.account_id WHERE m.conversation_id = UUID_TO_BIN(?) AND d.revoked_at IS NULL',
-        [seq, input.conversationId],
-      );
+      if (!await this.hasAcceptedPeer(connection, input.senderAccountId, input.conversationId, true)) throw new Error('not_friends');
+      const content: MessageContent = { text: input.body };
+      if (input.replySeq !== undefined) {
+        const target = await this.findBySequence(connection, input.conversationId, input.replySeq);
+        if (!target || target.system_kind || target.recalled_at) throw new Error('invalid_reply');
+        const original = this.readContent(target);
+        content.reply_to = {
+          reply_to_msg_id: input.replySeq, quote_text: original.text.slice(0, 240), sender_account_id: target.sender_account_id,
+          ...(original.attachment ? { reply_media: 'image' } : {}),
+        };
+      }
+      if (input.mediaId) {
+        const [rows] = await connection.execute(
+          'SELECT descriptor FROM media_objects WHERE media_id = UUID_TO_BIN(?) AND conversation_id = UUID_TO_BIN(?) AND owner_id = UUID_TO_BIN(?) AND message_seq IS NULL AND expires_at > UTC_TIMESTAMP(3) AND (JSON_EXTRACT(descriptor, \'$.ready\') IS NULL OR JSON_EXTRACT(descriptor, \'$.ready\') = TRUE) FOR UPDATE',
+          [input.mediaId, input.conversationId, input.senderAccountId],
+        );
+        const media = (rows as Array<{ descriptor: { attachment: ImageAttachment } | string }>)[0];
+        if (!media) throw new Error('invalid_attachment');
+        const descriptor = typeof media.descriptor === 'string' ? JSON.parse(media.descriptor) : media.descriptor;
+        content.attachment = descriptor.attachment;
+      }
+      const stored = await this.insertMessage(connection, input, content);
+      if (input.mediaId) {
+        await connection.execute('UPDATE media_objects SET message_seq = ? WHERE media_id = UUID_TO_BIN(?)', [stored.seq, input.mediaId]);
+      }
       await connection.commit();
-      return {
-        duplicate: false,
-        stored: {
-          conversation_id: input.conversationId, server_msg_id: messageId, seq,
-          sender_account_id: input.senderAccountId, sender_device_id: input.senderDeviceId,
-          chat_type: 'cloud', body: input.body, created_at: input.now,
-        },
-      };
+      return { duplicate: false, stored };
     } catch (error) {
       await connection.rollback().catch(() => undefined);
-      // A concurrent retry wins the unique key; the losing insert must still answer idempotently.
-      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ER_DUP_ENTRY') {
-        const raced = await this.findByClientId(this.business, input.senderDeviceId, input.clientMsgId);
-        if (raced) return { duplicate: true, stored: this.mapStored(raced) };
-      }
+      if ((error as { code?: string } | null)?.code === 'ER_DUP_ENTRY') throw new Error('duplicate_conflict');
       throw error;
     } finally {
       connection.release();
     }
   }
 
+  get hasMessageExtension(): boolean { return this.extensionReady; }
+
+  async appendSystem(input: SystemMessageInput, transaction?: PoolConnection): Promise<StoredMessage | null> {
+    if (!this.extensionReady) return null;
+    const connection = transaction ?? await this.business.getConnection();
+    try {
+      if (!transaction) await connection.beginTransaction();
+      await this.lockConversation(connection, input);
+      const clientMsgId = input.operationId ? '~' + createHash('sha256').update(JSON.stringify([input.conversationId, input.system.kind, input.operationId])).digest('hex').slice(0, 48) : '~' + randomUUID();
+      const existing = await this.findByClientId(connection, input.senderDeviceId, clientMsgId);
+      const stored = existing ? null : await this.insertMessage(connection, { ...input, clientMsgId, chatType: 'cloud', body: '' },
+        { text: '', system: input.system }, input.audienceAccountId, input.anchorSeq);
+      if (!transaction) await connection.commit();
+      return stored;
+    } catch (error) {
+      if (!transaction) await connection.rollback().catch(() => undefined);
+      throw error;
+    } finally {
+      if (!transaction) connection.release();
+    }
+  }
+
+  async recall(input: RecallInput): Promise<StoredMessage | null> {
+    if (!this.extensionReady) throw new Error('message_upgrade_pending');
+    const connection = await this.business.getConnection();
+    try {
+      await connection.beginTransaction();
+      await this.lockConversation(connection, input);
+      const target = await this.findBySequence(connection, input.conversationId, input.seq);
+      if (!target || target.sender_account_id !== input.senderAccountId || target.system_kind) throw new Error('recall_forbidden');
+      if (target.recalled_at) {
+        await connection.commit();
+        return null;
+      }
+      await connection.execute('UPDATE messages SET recalled_at = UTC_TIMESTAMP(3) WHERE conversation_id = UUID_TO_BIN(?) AND seq = ?',
+        [input.conversationId, input.seq]);
+      // 撤回提示不落在时间线末尾：锚点指向被撤回的那一行，显示位置与原来的气泡相同。
+      const system = await this.insertMessage(connection, { ...input, clientMsgId: randomUUID(), chatType: 'cloud', body: '' },
+        { text: '', system: { kind: 'recall', target_seq: input.seq } }, undefined, input.seq);
+      await connection.commit();
+      return system;
+    } catch (error) {
+      await connection.rollback().catch(() => undefined);
+      throw error;
+    } finally {
+      connection.release();
+    }
+  }
+
+  private async lockConversation(connection: PoolConnection, input: Pick<AppendInput, 'conversationId' | 'senderAccountId'>): Promise<void> {
+    const [rows] = await connection.execute(
+      'SELECT c.chat_type FROM conversations c JOIN conversation_members m ON m.conversation_id = c.conversation_id WHERE c.conversation_id = UUID_TO_BIN(?) AND m.account_id = UUID_TO_BIN(?) FOR UPDATE',
+      [input.conversationId, input.senderAccountId],
+    );
+    const row = (rows as Array<{ chat_type: string }>)[0];
+    if (!row) throw new Error('not_a_member');
+    if (row.chat_type !== 'cloud') throw new Error('secret_unsupported');
+  }
+
+  private async findBySequence(executor: Pick<Pool, 'execute'>, conversationId: string, seq: number) {
+    const [rows] = await executor.execute(
+      `SELECT ${this.selectedMessageColumns} FROM messages m WHERE m.conversation_id = UUID_TO_BIN(?) AND m.seq = ?`,
+      [conversationId, seq],
+    );
+    return (rows as Record<string, any>[])[0];
+  }
+
+  private async insertMessage(connection: PoolConnection, input: AppendInput, content: MessageContent, audienceAccountId?: string, anchorSeq?: number): Promise<StoredMessage> {
+    const [seqRows] = await connection.execute(
+      'UPDATE conversations SET seq = LAST_INSERT_ID(seq + 1) WHERE conversation_id = UUID_TO_BIN(?)', [input.conversationId],
+    );
+    if ((seqRows as { affectedRows: number }).affectedRows !== 1) throw new Error('conversation_missing');
+    const [nextRows] = await connection.query('SELECT LAST_INSERT_ID() AS next_seq');
+    const seq = Number((nextRows as Array<{ next_seq: number }>)[0]!.next_seq);
+    const messageId = randomUUID();
+    const rich = Boolean(content.attachment || content.reply_to || content.system);
+    const body = seal(this.bodyKey, Buffer.from(rich ? JSON.stringify(content) : content.text, 'utf8'));
+    await connection.execute(
+      'INSERT INTO messages (conversation_id, seq, message_id, sender_account_id, sender_device_id, client_msg_id, chat_type, body_ciphertext, key_version, created_at'
+        + (rich ? ', content_format, system_kind, reply_seq, audience_account_id, anchor_seq' : '') + ') VALUES (UUID_TO_BIN(?), ?, UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?, ?, ?, 1, FROM_UNIXTIME(? / 1000)'
+        + (rich ? ', 1, ?, ?, UUID_TO_BIN(?), ?)' : ')'),
+      [input.conversationId, seq, messageId, input.senderAccountId, input.senderDeviceId, input.clientMsgId, input.chatType,
+        body, input.now, ...(rich ? [content.system?.kind ?? null, content.reply_to?.reply_to_msg_id ?? null, audienceAccountId ?? null, anchorSeq ?? null] : [])],
+    );
+    await connection.execute(
+      'INSERT INTO message_deliveries (device_id, conversation_id, seq) SELECT d.device_id, m.conversation_id, ? FROM conversation_members m JOIN devices d ON d.account_id = m.account_id WHERE m.conversation_id = UUID_TO_BIN(?) AND d.revoked_at IS NULL AND (? IS NULL OR m.account_id = UUID_TO_BIN(?))',
+      [seq, input.conversationId, audienceAccountId ?? null, audienceAccountId ?? null],
+    );
+    return {
+      conversation_id: input.conversationId, server_msg_id: messageId, seq,
+      sender_account_id: input.senderAccountId, sender_device_id: input.senderDeviceId,
+      chat_type: input.chatType, body: content.text, content, created_at: input.now,
+      ...(audienceAccountId ? { audienceAccountId } : {}),
+      ...(anchorSeq !== undefined ? { anchorSeq } : {}),
+    };
+  }
+
   private async findByClientId(executor: Pick<Pool, 'execute'>, deviceId: string, clientMsgId: string) {
     const [rows] = await executor.execute(
-      `SELECT ${messageColumns} FROM messages m WHERE m.sender_device_id = UUID_TO_BIN(?) AND m.client_msg_id = ? LIMIT 1`,
+      `SELECT ${this.selectedMessageColumns} FROM messages m WHERE m.sender_device_id = UUID_TO_BIN(?) AND m.client_msg_id = ? LIMIT 1`,
       [deviceId, clientMsgId],
     );
     return (rows as Record<string, any>[])[0];
   }
 
+  private readContent(row: Record<string, any>): MessageContent {
+    const text = open(this.bodyKey, Buffer.from(row.body_ciphertext)).toString('utf8');
+    return Number(row.content_format) === 1 ? JSON.parse(text) as MessageContent : { text };
+  }
+
   private mapStored(row: Record<string, any>): StoredMessage {
+    const content = row.recalled_at ? { text: '', is_recalled: true } : this.readContent(row);
+    if (row.reply_recalled_at && content.reply_to) content.reply_recalled = true;
     return {
       conversation_id: row.conversation_id, server_msg_id: row.message_id, seq: Number(row.seq),
       sender_account_id: row.sender_account_id, sender_device_id: row.sender_device_id,
-      chat_type: row.chat_type, body: open(this.bodyKey, Buffer.from(row.body_ciphertext)).toString('utf8'),
-      created_at: new Date(row.created_at).getTime(),
+      chat_type: row.chat_type, body: content.text, content,
+      ...(row.audience_account_id ? { audienceAccountId: row.audience_account_id } : {}),
+      ...(row.anchor_seq === null || row.anchor_seq === undefined ? {} : { anchorSeq: Number(row.anchor_seq) }),
+      created_at: Number(row.created_at_ms),
     };
   }
 
   async history(conversationId: string, query: HistoryQuery): Promise<StoredMessage[]> {
     const limit = Math.min(Math.max(query.limit, 1), 500);
+    const viewer = this.extensionReady && query.viewerId;
+    const visibility = viewer ? ' AND (m.audience_account_id IS NULL OR m.audience_account_id = UUID_TO_BIN(?))' : '';
     if (query.order === 'descending') {
-      const before = query.beforeSeq ?? null;
-      const after = query.afterSeq ?? null;
+      const before = query.beforeSeq;
+      const after = query.afterSeq;
       const [rows] = await this.business.execute(
-        `SELECT ${messageColumns} FROM messages m
-          WHERE m.conversation_id = UUID_TO_BIN(?)
-            AND (? IS NULL OR m.seq < ?)
-            AND (? IS NULL OR m.seq > ?)
-          ORDER BY m.seq DESC LIMIT ?`,
-        [conversationId, before, before, after, after, limit],
+        `SELECT ${this.selectedMessageColumns} FROM messages m WHERE m.conversation_id = UUID_TO_BIN(?)`
+          + (before === undefined ? '' : ' AND m.seq < ?') + (after === undefined ? '' : ' AND m.seq > ?')
+          + visibility + ' ORDER BY m.seq DESC LIMIT ?',
+        [conversationId, ...(before === undefined ? [] : [before]), ...(after === undefined ? [] : [after]),
+          ...(viewer ? [viewer] : []), limit],
       );
       return (rows as Record<string, any>[]).map((row) => this.mapStored(row)).reverse();
     }
     const [rows] = await this.business.execute(
-      `SELECT ${messageColumns} FROM messages m
-        WHERE m.conversation_id = UUID_TO_BIN(?) AND m.seq > ?
+      `SELECT ${this.selectedMessageColumns} FROM messages m
+        WHERE m.conversation_id = UUID_TO_BIN(?) AND m.seq > ?${visibility}
         ORDER BY m.seq ASC LIMIT ?`,
-      [conversationId, query.afterSeq ?? 0, limit],
+      [conversationId, query.afterSeq ?? 0, ...(viewer ? [viewer] : []), limit],
     );
     return (rows as Record<string, any>[]).map((row) => this.mapStored(row));
   }
 
   async conversationFor(accountId: string, conversationId: string): Promise<ConversationState | null> {
+    const visible = this.extensionReady ? ' AND (msg.audience_account_id IS NULL OR msg.audience_account_id = me.account_id)' : '';
+    const last = (expression: string) => '(SELECT ' + expression + ' FROM messages msg WHERE msg.conversation_id = c.conversation_id' + visible + ' ORDER BY msg.seq DESC LIMIT 1)';
+    const currentSeq = this.extensionReady ? 'COALESCE(' + last('msg.seq') + ', 0)' : 'c.seq';
     const [rows] = await this.business.execute(
-      `SELECT c.seq, BIN_TO_UUID(p.account_id) AS peer_id, p.username, p.nickname, p.avatar_base64, p.shares_presence,
+      `SELECT ${currentSeq} AS seq, BIN_TO_UUID(p.account_id) AS peer_id, p.username, p.nickname, p.avatar_base64, p.shares_presence,
               f.status AS friend_status,
               (SELECT COUNT(*) FROM messages msg LEFT JOIN conversation_reads r
                  ON r.conversation_id = msg.conversation_id AND r.account_id = UUID_TO_BIN(?)
                WHERE msg.conversation_id = c.conversation_id AND msg.sender_account_id <> UUID_TO_BIN(?)
-                 AND msg.seq > COALESCE(r.last_seq, 0)) AS unread,
-              (SELECT UNIX_TIMESTAMP(msg.created_at) * 1000 FROM messages msg WHERE msg.conversation_id = c.conversation_id ORDER BY msg.seq DESC LIMIT 1) AS last_at,
-              (SELECT msg.body_ciphertext FROM messages msg WHERE msg.conversation_id = c.conversation_id ORDER BY msg.seq DESC LIMIT 1) AS last_body,
-              (SELECT BIN_TO_UUID(msg.sender_account_id) FROM messages msg WHERE msg.conversation_id = c.conversation_id ORDER BY msg.seq DESC LIMIT 1) AS last_sender
+                 ${this.extensionReady ? 'AND msg.system_kind IS NULL AND msg.recalled_at IS NULL' : ''} AND msg.seq > COALESCE(r.last_seq, 0)) AS unread,
+              ${last('UNIX_TIMESTAMP(msg.created_at) * 1000')} AS last_at,
+              ${last('msg.body_ciphertext')} AS last_body,
+              ${this.extensionReady ? `${last('msg.content_format')} AS last_format, ${last('msg.recalled_at')} AS last_recalled,` : ''}
+              ${last('BIN_TO_UUID(msg.sender_account_id)')} AS last_sender
          FROM conversations c
          JOIN conversation_members me ON me.conversation_id = c.conversation_id AND me.account_id = UUID_TO_BIN(?)
          JOIN conversation_members pm ON pm.conversation_id = c.conversation_id AND pm.account_id <> UUID_TO_BIN(?)
@@ -223,7 +346,8 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
     let preview = null as ConversationState['last_message'];
     if (row.last_body) {
       try {
-        const text = open(this.bodyKey, Buffer.from(row.last_body)).toString('utf8');
+        const text = row.last_recalled ? messageSummary({ text: '', is_recalled: true })
+          : messageSummary(this.readContent({ body_ciphertext: row.last_body, content_format: row.last_format }));
         preview = {
           seq: Number(row.seq), text: text.length > PREVIEW_LIMIT ? text.slice(0, PREVIEW_LIMIT) + '…' : text,
           at: Number(row.last_at ?? 0), sender_account_id: row.last_sender,
@@ -277,7 +401,7 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
 
   async drain(deviceId: string, cursor: number, limit: number): Promise<StoredMessage[]> {
     const [rows] = await this.business.execute(
-      `SELECT ${messageColumns} FROM message_deliveries d
+      `SELECT ${this.selectedMessageColumns} FROM message_deliveries d
          JOIN messages m ON m.conversation_id = d.conversation_id AND m.seq = d.seq
         WHERE d.device_id = UUID_TO_BIN(?) AND d.delivered_at IS NULL AND m.seq > ?
         ORDER BY m.seq ASC LIMIT ?`,
@@ -287,8 +411,18 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
   }
 
   async isFriend(accountId: string, conversationId: string): Promise<boolean> {
-    const state = await this.conversationFor(accountId, conversationId);
-    return state?.is_friend ?? false;
+    return this.hasAcceptedPeer(this.business, accountId, conversationId);
+  }
+
+  private async hasAcceptedPeer(connection: Pick<Pool, 'execute'>, accountId: string, conversationId: string, lock = false): Promise<boolean> {
+    const [rows] = await connection.execute(
+      "SELECT 1 FROM conversation_members me JOIN conversations c ON c.conversation_id = me.conversation_id " +
+      "JOIN conversation_members peer ON peer.conversation_id = me.conversation_id AND peer.account_id <> me.account_id " +
+      "JOIN friends f ON f.account_id = me.account_id AND f.friend_id = peer.account_id " +
+      "WHERE me.conversation_id = UUID_TO_BIN(?) AND me.account_id = UUID_TO_BIN(?) AND c.chat_type = 'cloud' AND f.status = 'accepted' LIMIT 1" +
+      (lock ? ' FOR SHARE OF f' : ''), [conversationId, accountId],
+    );
+    return (rows as unknown[]).length !== 0;
   }
 
   async sealForDevice(deviceId: string, plaintext: Buffer): Promise<string> {
@@ -379,11 +513,11 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
     try {
       await connection.beginTransaction();
       const [rows] = await connection.execute(
-        'SELECT BIN_TO_UUID(s.account_id) AS account_id, BIN_TO_UUID(s.device_id) AS device_id, u.username, s.refresh_digest, s.revoked_at, s.expires_at FROM chat_refresh_sessions s JOIN users u ON u.account_id = s.account_id WHERE s.session_id = UUID_TO_BIN(?) FOR UPDATE',
+        'SELECT BIN_TO_UUID(s.account_id) AS account_id, BIN_TO_UUID(s.device_id) AS device_id, u.username, s.refresh_digest, s.revoked_at, UNIX_TIMESTAMP(s.expires_at) * 1000 AS expires_at_ms FROM chat_refresh_sessions s JOIN users u ON u.account_id = s.account_id WHERE s.session_id = UUID_TO_BIN(?) FOR UPDATE',
         [input.sessionId],
       );
       const row = (rows as Record<string, any>[])[0];
-      if (!row || row.revoked_at || !row.expires_at || new Date(row.expires_at).getTime() <= input.rotatedAt) {
+      if (!row || row.revoked_at || !row.expires_at_ms || Number(row.expires_at_ms) <= input.rotatedAt) {
         await connection.rollback();
         return { status: 'missing' };
       }
@@ -391,10 +525,10 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
       const presented = Buffer.from(input.presentedDigest, 'hex');
       if (stored.length !== presented.length || !timingSafeEqual(stored, presented)) {
         const [consumed] = await connection.execute(
-          'SELECT consumed_at FROM chat_refresh_consumed WHERE session_id = UUID_TO_BIN(?) AND refresh_digest = ?',
+          'SELECT UNIX_TIMESTAMP(consumed_at) * 1000 AS consumed_at_ms FROM chat_refresh_consumed WHERE session_id = UUID_TO_BIN(?) AND refresh_digest = ?',
           [input.sessionId, presented],
         );
-        const consumedRows = consumed as Array<{ consumed_at: Date | string }>;
+        const consumedRows = consumed as Array<{ consumed_at_ms: number }>;
         if (!consumedRows.length) {
           await connection.rollback();
           return { status: 'missing' };
@@ -402,7 +536,7 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
         // Two tabs, a retried request or a second page load can present the token that was
         // just rotated. Inside the grace window that is a race, not a replay: rotate again
         // instead of revoking the whole family and signing the user out.
-        const consumedAt = new Date(consumedRows[0]!.consumed_at).getTime();
+        const consumedAt = Number(consumedRows[0]!.consumed_at_ms);
         if (input.rotatedAt - consumedAt > refreshGraceMs) {
           await connection.execute('UPDATE chat_refresh_sessions SET revoked_at = NOW(3) WHERE session_id = UUID_TO_BIN(?)', [input.sessionId]);
           await connection.commit();
@@ -416,8 +550,8 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
         return { status: 'rotated', accountId: row.account_id, deviceId: row.device_id, username: row.username };
       }
       await connection.execute(
-        'INSERT INTO chat_refresh_consumed (session_id, refresh_digest, consumed_at) VALUES (UUID_TO_BIN(?), ?, ?)',
-        [input.sessionId, stored, new Date(input.rotatedAt)],
+        'INSERT INTO chat_refresh_consumed (session_id, refresh_digest, consumed_at) VALUES (UUID_TO_BIN(?), ?, FROM_UNIXTIME(? / 1000))',
+        [input.sessionId, stored, input.rotatedAt],
       );
       await connection.execute(
         'UPDATE chat_refresh_sessions SET refresh_digest = UNHEX(?), rotated_at = FROM_UNIXTIME(? / 1000) WHERE session_id = UUID_TO_BIN(?)',

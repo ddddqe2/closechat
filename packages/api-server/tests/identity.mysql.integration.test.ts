@@ -11,6 +11,15 @@ import { createChatApi } from '../src/http.ts';
 import { EP } from '@closechat/shared/endpoints';
 import { createAdmissionRedis, AdmissionLimiter } from '../src/rate-limit.ts';
 import { createCredentialVerifier, registerAccount } from '../src/registration.ts';
+import { ChatImages } from '../src/media/images.ts';
+import { LocalMediaStore, MediaStorage, S3MediaStore } from '../src/media/storage.ts';
+import { ChatSessions } from '../src/session.ts';
+import { MySqlChatStore } from '../src/mysql-store.ts';
+import { openConversation } from '../src/social.ts';
+import { readHistoryWindow, resolveHistoryQuery } from '@closechat/shared/chat-store';
+import type { ImageAttachment } from '@closechat/shared/protocol';
+import sharp from 'sharp';
+import { verifyChatBrowser } from './chat.browser-fixture.ts';
 
 const urls = {
   business: process.env.CLOSECHAT_TEST_DATABASE_URL,
@@ -104,6 +113,130 @@ test('schema source is replayable and supports registration transactions', { ski
     assert.equal((await send()).status, 201);
     for (let count = 0; count < 4; count++) assert.equal((await send()).status, 400);
     assert.equal((await send()).status, 429);
+    await t.test('private media survives local to S3 and bucket rotation, then recall revokes HTTP reads', async (mediaTest) => {
+      const peer = randomUUID();
+      const outsider = randomUUID();
+      const owner = winner.accountId;
+      await business.execute('INSERT INTO users (account_id, username, nickname, joined_at) VALUES (UUID_TO_BIN(?), ?, ?, UTC_TIMESTAMP(3)), (UUID_TO_BIN(?), ?, ?, UTC_TIMESTAMP(3))',
+        [peer, 'peer-' + suffix, 'Peer', outsider, 'other-' + suffix, 'Other']);
+      await business.execute("INSERT INTO friends (account_id, friend_id, status, requested_by) VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), 'accepted', UUID_TO_BIN(?)), (UUID_TO_BIN(?), UUID_TO_BIN(?), 'accepted', UUID_TO_BIN(?))",
+        [owner, peer, owner, peer, owner, owner]);
+      const conversationId = await openConversation(business, owner, peer);
+      const key = Buffer.alloc(32, 33).toString('base64url');
+      const store = new MySqlChatStore(business, pools[1]!, key, key);
+      const sessions = new ChatSessions(key, Buffer.alloc(32, 34).toString('base64url'));
+      const credentials = new Map<string, { deviceId: string; token: string }>();
+      for (const accountId of [owner, peer, outsider]) {
+        const deviceId = randomUUID();
+        assert.ok(await store.ensureDevice(accountId, deviceId, 'fixture'));
+        const session = await sessions.start(store, accountId, deviceId);
+        credentials.set(accountId, { deviceId, token: session.accessToken });
+      }
+      const localStore = new LocalMediaStore(join(cwd, 'media-root'));
+      const makeImages = (router: MediaStorage) => new ChatImages(business, store, router, limiter, key);
+      let active = makeImages(new MediaStorage(localStore));
+      const mediaServer = createChatApi({ pool: business, registrationLimiter: limiter,
+        authenticate: async ctx => {
+          const claims = sessions.verifyAccess(ctx.get('authorization').slice(7));
+          return claims && await store.isSessionActive(claims.sessionId, claims.sub, claims.deviceId) ? claims : null;
+        },
+        media: (ctx, claims, path) => active.handle(ctx, claims, path),
+      }).listen(0, '127.0.0.1');
+      mediaTest.after(() => new Promise<void>(resolve => mediaServer.close(() => resolve())));
+      await once(mediaServer, 'listening');
+      const endpoint = mediaServer.address();
+      assert.ok(endpoint && typeof endpoint === 'object');
+      const request = (path: string, accountId?: string, body?: Buffer) => fetch('http://127.0.0.1:' + endpoint.port + path, {
+        headers: { ...(accountId ? { authorization: 'Bearer ' + credentials.get(accountId)!.token } : {}), ...(body ? { 'content-type': 'application/octet-stream' } : {}) },
+        signal: AbortSignal.timeout(10_000), ...(body ? { method: 'POST', body: new Uint8Array(body) } : {}),
+      });
+      const uploadPath = EP.media.upload(conversationId);
+      const source = await sharp({ create: { width: 800, height: 100, channels: 3, background: '#112233' } }).png().toBuffer();
+      assert.equal((await request(uploadPath, undefined, source)).status, 401);
+      assert.equal((await request(uploadPath, outsider, source)).status, 404);
+      assert.equal((await request(uploadPath, owner, Buffer.from('<svg/>'))).status, 422);
+      const upload = async () => {
+        const response = await request(uploadPath, owner, source);
+        assert.equal(response.status, 201);
+        const data = (await response.json() as { data: ImageAttachment }).data;
+        assert.deepEqual([data.width, data.height], [800, 100]);
+        assert.equal((await request(EP.media.object(data.id, 'preview'), peer)).status, 404);
+        return data;
+      };
+      const sendMedia = (attachment: ImageAttachment, suffix: string, body: string) => store.append({
+        conversationId, senderAccountId: owner, senderDeviceId: credentials.get(owner)!.deviceId,
+        clientMsgId: 'image-' + suffix, chatType: 'cloud', now: Date.now(), body, mediaId: attachment.id,
+      });
+      const localImage = await upload();
+      const localMessage = await sendMedia(localImage, 'local', 'image in local storage');
+      const preview = EP.media.object(localImage.id, 'preview');
+      const original = EP.media.object(localImage.id, 'original');
+      assert.equal((await request(preview, outsider)).status, 404);
+      const image = await request(preview, peer);
+      assert.equal(image.headers.get('content-type'), 'image/webp');
+      assert.equal(image.headers.get('cache-control'), 'no-store');
+      assert.equal((await sharp(Buffer.from(await image.arrayBuffer())).metadata()).width, 512);
+      assert.equal((await sharp(Buffer.from(await (await request(original, peer)).arrayBuffer())).metadata()).width, 800);
+      await assert.rejects(sendMedia(localImage, 'reuse', ''), /invalid_attachment/);
+      const [[location]] = await business.query('SELECT backend_id, key_prefix FROM media_objects WHERE media_id = UUID_TO_BIN(?)', [localImage.id]) as [[{ backend_id: string; key_prefix: string }], unknown];
+      assert.equal(location?.backend_id, 'local');
+      const stored = await localStore.get(location!.key_prefix + '/original.enc', localImage.bytes + 29);
+      assert.equal(stored?.[0], 1);
+      assert.equal(stored?.includes(Buffer.from('RIFF')), false);
+
+      const testS3 = process.env.CLOSECHAT_TEST_S3_ENDPOINT;
+      if (process.env.CI) assert.equal(testS3, 'http://127.0.0.1:9000');
+      if (testS3) {
+        assert.equal(testS3, 'http://127.0.0.1:9000');
+        const fixtureS3 = { endpoint: testS3, baseUrl: '', accessUrl: '', region: 'us-east-1', forcePathStyle: true,
+          accessKeyId: 'closechat-ci', secretAccessKey: 'closechat-fixture-only' };
+        const first = new S3MediaStore({ ...fixtureS3, bucket: 'closechat-ci-primary' });
+        const next = new S3MediaStore({ ...fixtureS3, bucket: 'closechat-ci-rotation' });
+        const firstRouter = new MediaStorage(localStore, first);
+        await firstRouter.start();
+        mediaTest.after(() => firstRouter.close());
+        active = makeImages(firstRouter);
+        const s3Image = await upload();
+        await sendMedia(s3Image, 'primary', '');
+        active = makeImages(new MediaStorage(localStore, next, [first]));
+        const rotatedImage = await upload();
+        await sendMedia(rotatedImage, 'rotation', 'new bucket');
+        for (const [attachment, backend] of [[s3Image, first], [rotatedImage, next]] as const) {
+          const [[target]] = await business.query('SELECT backend_id, key_prefix FROM media_objects WHERE media_id = UUID_TO_BIN(?)', [attachment.id]) as [[{ backend_id: string; key_prefix: string }], unknown];
+          assert.equal(target?.backend_id, backend.id);
+          assert.equal((await request(EP.media.object(attachment.id, 'preview'), peer)).status, 200);
+          assert.equal((await backend.get(target!.key_prefix + '/original.enc', attachment.bytes + 29))?.[0], 1);
+        }
+        assert.equal((await request(preview, peer)).status, 200);
+      }
+
+      const quote = await store.append({ conversationId, senderAccountId: peer, senderDeviceId: credentials.get(peer)!.deviceId,
+        clientMsgId: 'reply', chatType: 'cloud', body: 'Received', replySeq: localMessage.stored.seq, now: Date.now() });
+      await assert.rejects(store.recall({ conversationId, senderAccountId: peer, senderDeviceId: credentials.get(peer)!.deviceId,
+        seq: localMessage.stored.seq, now: Date.now() }), /recall_forbidden/);
+      const recall = { conversationId, senderAccountId: owner, senderDeviceId: credentials.get(owner)!.deviceId,
+        seq: localMessage.stored.seq, now: Date.now() };
+      const recalled = await Promise.all([store.recall(recall), store.recall(recall)]);
+      assert.equal(recalled.filter(Boolean).length, 1);
+      assert.equal((await request(preview, peer)).status, 404);
+      assert.equal((await request(original, peer)).status, 404);
+      const page = await readHistoryWindow(store, conversationId, { ...resolveHistoryQuery({}), viewerId: peer }, recalled.find(Boolean)!.seq, quote.stored.seq);
+      assert.ok(page?.messages.find(row => row.seq === quote.stored.seq)?.content?.reply_recalled);
+      assert.equal(page?.messages.find(row => row.seq === localMessage.stored.seq)?.content?.attachment, undefined);
+      const privateMessage = await store.appendSystem({ conversationId, senderAccountId: owner,
+        senderDeviceId: credentials.get(owner)!.deviceId, now: Date.now(), system: { kind: 'not_friends' }, audienceAccountId: owner });
+      assert.ok(privateMessage);
+      assert.equal((await store.history(conversationId, { ...resolveHistoryQuery({}), viewerId: peer })).some(row => row.seq === privateMessage.seq), false);
+      assert.equal((await store.drain(credentials.get(peer)!.deviceId, 0, 30)).some(row => row.seq === privateMessage.seq), false);
+      assert.equal((await store.conversationFor(peer, conversationId))?.last_seq, privateMessage.seq - 1);
+      if (process.env.CLOSECHAT_TEST_BROWSER === '1') {
+        await mediaTest.test('browser keeps geometry stable and locates a quote across 68 pages', { timeout: 120_000 }, browserTest =>
+          verifyChatBrowser(browserTest, { pool: business, store, sessions, limiter, media: active, conversationId, image: source,
+            users: [{ name: winner.username, id: owner, deviceId: credentials.get(owner)!.deviceId },
+              { name: 'peer-' + suffix, id: peer, deviceId: credentials.get(peer)!.deviceId }],
+          }));
+      }
+    });
     redis.disconnect();
     assert.equal((await send()).status, 503);
   } finally {

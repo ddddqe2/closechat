@@ -6,7 +6,67 @@
 export type ChatType = 'cloud' | 'secret';
 export type Presence = 'online' | 'offline' | 'unknown';
 
+export interface MessageReplyHeader {
+  reply_to_msg_id: number;
+  quote_text: string;
+  sender_account_id: string;
+  reply_media?: 'image';
+}
+
+export type SystemMessage =
+  | { kind: 'recall'; target_seq: number }
+  | { kind: 'friend_added' }
+  | { kind: 'not_friends' };
+
+export interface MessageContent {
+  text: string;
+  attachment?: ImageAttachment;
+  reply_to?: MessageReplyHeader;
+  reply_recalled?: boolean;
+  is_recalled?: boolean;
+  system?: SystemMessage;
+}
+
+export interface SendMessageBody {
+  text: string;
+  media_id?: string;
+  reply_to?: { reply_to_msg_id: number };
+}
+
+export function parseSendMessageBody(value: unknown): SendMessageBody | null {
+  if (!value || typeof value !== 'object') return null;
+  const body = value as Partial<SendMessageBody>;
+  if (typeof body.text !== 'string' || body.text.length > 8000) return null;
+  if (body.media_id !== undefined && (typeof body.media_id !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(body.media_id))) return null;
+  if (!body.text.trim() && !body.media_id) return null;
+  if (body.reply_to !== undefined && (!body.reply_to || !validMessageSequence(body.reply_to.reply_to_msg_id))) return null;
+  return { text: body.text, ...(body.media_id ? { media_id: body.media_id } : {}),
+    ...(body.reply_to ? { reply_to: { reply_to_msg_id: body.reply_to.reply_to_msg_id } } : {}) };
+}
+
+function validMessageSequence(seq: unknown): seq is number {
+  return typeof seq === 'number' && Number.isSafeInteger(seq) && seq > 0;
+}
+
+export function messageSummary(content: MessageContent): string {
+  if (content.system?.kind === 'recall' || content.is_recalled) return '撤回了一条消息';
+  if (content.system?.kind === 'friend_added') return '你们已成为好友';
+  if (content.system?.kind === 'not_friends') return '请先添加对方为好友';
+  const text = (content.attachment ? '[图片] ' : '') + content.text;
+  return text.trimEnd();
+}
+
 export const PROTOCOL_VERSION = 1;
+export const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
+
+export interface ImageAttachment {
+  id: string;
+  kind: 'image';
+  width: number;
+  height: number;
+  bytes: number;
+  mime: 'image/webp';
+}
 
 /** Canonical avatar wire form shared by profiles, friend lists and conversation peers. */
 export type AvatarData = string | null;
@@ -15,6 +75,7 @@ export type ClientFrame =
   | { type: 'auth'; request_id: string; token: string; device_id: string; protocol: number }
   | { type: 'sync.request'; request_id: string; cursors: Array<{ conversation_id: string; after_seq: number }> }
   | { type: 'message.send'; request_id: string; client_msg_id: string; conversation_id: string; chat_type: ChatType; ciphertext: string }
+  | { type: 'message.recall'; request_id: string; conversation_id: string; seq: number; ciphertext: string }
   | { type: 'sync.ack'; message_ids: string[] }
   | { type: 'message.read'; conversation_id: string; seq: number }
   | { type: 'ping'; nonce: string };
@@ -23,7 +84,8 @@ export type ServerFrame =
   | { type: 'connection.ready'; request_id: string; session_id: string; device_id: string; server_salt: string; protocol: number }
   | { type: 'sync.response'; request_id: string; messages: DeliveredMessage[]; conversations: ConversationState[];
       friends: FriendState[]; requests: FriendRequestState[]; presence: Record<string, Presence>; cursor: number }
-  | { type: 'message.ack'; request_id: string; client_msg_id: string; server_msg_id: string; seq: number }
+  | { type: 'message.ack'; request_id: string; client_msg_id: string; server_msg_id: string; seq: number; duplicate?: boolean }
+  | { type: 'message.recall.ack'; request_id: string }
   | { type: 'message.new'; message: DeliveredMessage }
   | { type: 'conversation.update'; conversation: ConversationState }
   | { type: 'presence.update'; account_id: string; status: Presence; devices: number }
@@ -37,7 +99,7 @@ export type ServerFrame =
 export type ErrorCode =
   | 'auth_required' | 'auth_failed' | 'protocol_mismatch' | 'invalid_frame'
   | 'not_a_member' | 'not_friends' | 'secret_unsupported' | 'duplicate_conflict' | 'rate_limited'
-  | 'server_busy' | 'internal';
+  | 'invalid_reply' | 'invalid_attachment' | 'recall_forbidden' | 'message_upgrade_pending' | 'server_busy' | 'internal';
 
 export interface DeliveredMessage {
   conversation_id: string;
@@ -48,6 +110,8 @@ export interface DeliveredMessage {
   chat_type: ChatType;
   /** Sealed with the receiving device's own auth_key; never the sender's envelope. */
   ciphertext: string;
+  /** System rows only: the sequence whose timeline slot this row occupies. */
+  anchor_seq?: number;
   created_at: number;
 }
 
@@ -107,10 +171,13 @@ export function parseClientFrame(input: unknown): ClientFrame | null {
           && ((item as Record<string, unknown>).after_seq as number) >= 0)
         ? frame as ClientFrame : null;
     case 'message.send':
-      return limit(frame.request_id, 64) && limit(frame.client_msg_id, 64) && limit(frame.conversation_id, 64)
+      return limit(frame.request_id, 64) && limit(frame.client_msg_id, 64) && !(frame.client_msg_id as string).startsWith('~') && limit(frame.conversation_id, 64)
         && (frame.chat_type === 'cloud' || frame.chat_type === 'secret')
         && typeof frame.ciphertext === 'string' && frame.ciphertext.length > 0 && frame.ciphertext.length <= 1_048_576
         ? frame as ClientFrame : null;
+    case 'message.recall':
+      return limit(frame.request_id, 64) && limit(frame.conversation_id, 64) && validMessageSequence(frame.seq)
+        && limit(frame.ciphertext, 1024) ? frame as ClientFrame : null;
     case 'sync.ack':
       return Array.isArray(frame.message_ids) && frame.message_ids.length > 0 && frame.message_ids.length <= 200
         && frame.message_ids.every(id => limit(id, 64)) ? frame as ClientFrame : null;

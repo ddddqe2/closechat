@@ -4,6 +4,7 @@
  * exposing long-lived credentials to page script.
  */
 import { EP } from '@closechat/shared/endpoints';
+import type { ImageAttachment } from '@closechat/shared/protocol';
 import type { HandshakeTransport } from '@closechat/shared/client-crypto';
 
 export interface SessionIdentity {
@@ -84,11 +85,21 @@ export interface Conversation {
   presence: 'online' | 'offline' | 'unknown';
 }
 
+export interface ImageUploadTicket {
+  media_id: string;
+  key: string;
+  key_prefix: string;
+  mode: 's3' | 'local';
+  uploads: { original: { url: string; size: number }; preview: { url: string; size: number } };
+}
+
 export interface HistoryMessage {
   seq: number;
   ciphertext: string;
   sender: string;
   at: number;
+  /** System rows only: the sequence whose timeline slot this row occupies. */
+  anchor_seq?: number;
 }
 
 export class ApiError extends Error {
@@ -117,19 +128,23 @@ export function currentAccessToken(): string { return accessToken; }
 
 function headersFor(init: RequestInit): Headers {
   const headers = new Headers(init.headers);
-  if (init.body !== undefined) headers.set('content-type', 'application/json');
+  if (init.body !== undefined && !headers.has('content-type')) headers.set('content-type', 'application/json');
   if (accessToken) headers.set('authorization', 'Bearer ' + accessToken);
   if (init.method && init.method !== 'GET' && init.method !== 'HEAD') headers.set('x-closechat-request', '1');
   return headers;
 }
 
-async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
-  let response: Response;
+async function request(path: string, init: RequestInit): Promise<Response> {
   try {
-    response = await fetch(path, { ...init, headers: headersFor(init), credentials: 'same-origin' });
-  } catch {
+    return await fetch(path, { ...init, headers: headersFor(init), credentials: 'same-origin' });
+  } catch (error) {
+    if (init.signal?.aborted) throw error;
     throw new ApiError('network', 0, '网络不可用，请检查连接');
   }
+}
+
+async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await request(path, init);
   const payload = await response.json().catch(() => null) as
     { code?: unknown; message?: unknown; data?: unknown } | null;
   if (!response.ok) {
@@ -183,21 +198,93 @@ export const api = {
   friendAction: (action: 'request' | 'accept' | 'reject' | 'remove', username: string) => send<{ status: string }>(EP.friends[action], { username }),
   conversations: () => call<{ conversations: Conversation[] }>(EP.conversations.list),
   openConversation: (username: string) => send<{ conversation_id: string; conversation: Conversation | null }>(EP.conversations.open, { username }),
-  history: (conversationId: string, query: { before_seq?: number; after_seq?: number; limit?: number } = {}) => {
+  initImage: (conversationId: string, input: { width: number; height: number; original: { size: number }; preview: { size: number } }) =>
+    send<ImageUploadTicket>(EP.media.uploadInit(conversationId), input),
+  async uploadImagePart(ticket: ImageUploadTicket, variant: 'original' | 'preview', bytes: Blob): Promise<void> {
+    const target = ticket.uploads[variant];
+    const local = !/^https?:/i.test(target.url);
+    const headers = new Headers({ 'content-type': 'application/octet-stream' });
+    if (local && accessToken) headers.set('authorization', 'Bearer ' + accessToken);
+    const response = await fetch(target.url, { method: 'PUT', body: bytes, headers, ...(local ? { credentials: 'same-origin' } : {}) });
+    if (!response.ok) throw new ApiError('image_upload_failed', response.status, '图片上传失败');
+  },
+  completeImage: (mediaId: string, sha256: { original: string; preview: string }) =>
+    send<ImageAttachment>(EP.media.uploadComplete(mediaId), { sha256 }),
+  uploadImage: (conversationId: string, file: Blob, signal?: AbortSignal) => call<ImageAttachment>(EP.media.upload(conversationId), {
+    method: 'POST', body: file, headers: { 'content-type': 'application/octet-stream' }, ...(signal ? { signal } : {}),
+  }),
+  async image(mediaId: string, variant: 'preview' | 'original', signal: AbortSignal): Promise<Blob> {
+    const response = await request(EP.media.object(mediaId, variant), { signal });
+    if (!response.ok || response.headers.get('content-type')?.split(';')[0] !== 'image/webp') {
+      throw new ApiError('media_unavailable', response.status, '图片暂时无法加载');
+    }
+    return response.blob();
+  },
+  history: (conversationId: string, query: { before_seq?: number; after_seq?: number; around_seq?: number; limit?: number } = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (query.before_seq !== undefined) params.set('before_seq', String(query.before_seq));
     if (query.after_seq !== undefined) params.set('after_seq', String(query.after_seq));
+    if (query.around_seq !== undefined) params.set('around_seq', String(query.around_seq));
     if (query.limit !== undefined) params.set('limit', String(query.limit));
     const suffix = params.toString();
-    return call<{ messages: HistoryMessage[]; conversation: Conversation; has_more: boolean; next_before: number | null }>(
-      EP.conversations.messages(conversationId) + (suffix ? '?' + suffix : ''),
+    return call<{ messages: HistoryMessage[]; conversation: Conversation; has_more: boolean; next_before: number | null; has_newer: boolean; next_after: number | null }>(
+      EP.conversations.messages(conversationId) + (suffix ? '?' + suffix : ''), signal ? { signal } : {},
     );
   },
   markRead: (conversationId: string, seq: number) => send<{ conversation: Conversation }>(EP.conversations.read(conversationId), { seq }),
 };
 
-export function describeError(error: unknown): string {
-  if (error instanceof ApiError) return error.message;
-  if (error instanceof Error) return error.message;
-  return '操作未能完成，请重试';
+export function describeError(error: unknown, fallback = '操作未能完成，请重试'): string {
+  if (error instanceof ApiError) {
+    const copy: Record<string, string> = {
+      network: '网络不可用，请检查连接后重试',
+      auth_required: '登录状态已失效，请重新登录',
+      auth_failed: '登录状态已失效，请重新登录',
+      invalid_credentials: '用户名或密码不正确',
+      invalid_login_request: '请填写用户名、密码并重新登录',
+      rate_limited: '操作太频繁，请稍后再试',
+      service_unavailable: '服务暂时不可用，请稍后再试',
+      login_unavailable: '登录服务暂时不可用，请稍后再试',
+      registration_busy: '注册请求较多，请稍后再试',
+      not_friends: '请先添加对方为好友',
+      not_a_member: '这个会话已不可用',
+      message_upgrade_pending: '图片与引用功能尚未启用，请联系部署者完成升级',
+      invalid_image: '图片无法识别，请换一张 JPEG、PNG 或 WebP 图片',
+      unsupported_image_upload: '图片格式不受支持',
+      image_too_large: '图片过大，请选择 10 MiB 以内的图片',
+      image_length_required: '图片上传不完整，请重新选择',
+      incomplete_image_upload: '图片上传不完整，请重新选择',
+      media_upload_busy: '图片服务繁忙，请稍后再试',
+      media_read_busy: '图片服务繁忙，请稍后再试',
+      media_unavailable: '图片暂时无法加载',
+      media_backend_unavailable: '图片存储暂时不可用',
+      invalid_attachment: '这张图片已失效，请重新发送',
+      invalid_reply: '原消息已无法引用，请取消引用后重发',
+      recall_forbidden: '只能撤回自己发送的消息',
+      duplicate_conflict: '这条消息与之前的发送记录冲突，请重新编辑',
+      invalid_invitation: '邀请码无效、已过期或已用尽',
+      invitation_required: '请输入邀请码',
+      username_unavailable: '这个用户名已被占用',
+      already_friends: '你们已经是好友',
+      already_requested: '好友请求已发送，请等待对方回应',
+      no_request: '没有待处理的好友请求',
+      not_found: '请求的内容不存在或已不可用',
+      invalid_request: '提交的信息不完整，请检查后重试',
+      body_too_large: '提交的内容过大',
+      unsupported_media_type: '提交的格式不受支持',
+    };
+    const mapped = copy[error.code];
+    if (mapped) return mapped;
+    if (error.status === 401) return '登录状态已失效，请重新登录';
+    if (error.status === 403) return '你没有执行此操作的权限';
+    if (error.status === 404) return '请求的内容不存在或已不可用';
+    if (error.status === 429) return '操作太频繁，请稍后再试';
+    if (error.status >= 500) return '服务暂时不可用，请稍后再试';
+  }
+  const message = error instanceof Error ? error.message.trim() : '';
+  // 服务端内部错误、SQL 与栈信息不能进入用户界面。
+  if (!message || /\b(?:SQL|schema|table|column|constraint|MySQL|ER_|ECONN|ENOENT|stack|undefined|null|internal|media_[a-z_]+|invalid_[a-z_]+|duplicate_[a-z_]+)\b/i.test(message)) {
+    return fallback;
+  }
+  return message.length <= 160 ? message : fallback;
 }

@@ -4,7 +4,7 @@
  */
 import { createHash } from 'node:crypto';
 import type { DatabaseClient } from './database.ts';
-import type { TableDefinition } from './schema.ts';
+import { chatMessageExtensionColumns, type TableDefinition } from './schema.ts';
 
 export interface ColumnState { type: string; required: boolean }
 export interface TableState {
@@ -119,6 +119,13 @@ export function planSchema(client: DatabaseClient, tables: readonly TableDefinit
     actions.push(...indexActions);
   }
   return { actions, blockers };
+}
+
+export function isPendingChatMessageExtension(action: SchemaAction): boolean {
+  if (action.table === 'media_objects') return action.sql.startsWith('CREATE TABLE IF NOT EXISTS ');
+  if (action.table !== 'messages') return false;
+  const columns = Object.keys(chatMessageExtensionColumns);
+  return columns.some(column => action.sql.startsWith('ALTER TABLE ' + quote('mysql', 'messages') + ' ADD COLUMN ' + quote('mysql', column) + ' '));
 }
 
 export function planDigest(plans: unknown): string {
