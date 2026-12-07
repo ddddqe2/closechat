@@ -148,9 +148,11 @@ jobs:
           AWS_ACCESS_KEY_ID: closechat-ci
           AWS_SECRET_ACCESS_KEY: closechat-fixture-only
           AWS_DEFAULT_REGION: us-east-1
+          MINIO_API_CORS_ALLOW_ORIGIN: '*'
         run: |
           docker run --detach --name closechat-ci-s3 --publish 127.0.0.1:9000:9000 \
             --env MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" --env MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
+            --env MINIO_API_CORS_ALLOW_ORIGIN="$MINIO_API_CORS_ALLOW_ORIGIN" \
             cgr.dev/chainguard/minio:latest server /data
           if ! curl --fail --silent --show-error --retry 30 --retry-all-errors --retry-delay 1 --retry-max-time 60 --connect-timeout 2 --max-time 5 http://127.0.0.1:9000/minio/health/ready; then
             docker logs closechat-ci-s3
@@ -158,10 +160,10 @@ jobs:
           fi
           aws --endpoint-url "$CLOSECHAT_TEST_S3_ENDPOINT" s3api create-bucket --bucket closechat-ci-primary
           aws --endpoint-url "$CLOSECHAT_TEST_S3_ENDPOINT" s3api create-bucket --bucket closechat-ci-rotation
-          for bucket in closechat-ci-primary closechat-ci-rotation; do
-            aws --endpoint-url "$CLOSECHAT_TEST_S3_ENDPOINT" s3api put-bucket-cors --bucket "$bucket" \
-              --cors-configuration '{"CORSRules":[{"AllowedOrigins":["*"],"AllowedMethods":["PUT","GET","HEAD"],"AllowedHeaders":["*"],"ExposeHeaders":["ETag"]}]}'
-          done
+          # Community MinIO returns NotImplemented for PutBucketCors. Its global CORS policy
+          # handles the presigned browser PUTs used by this isolated fixture.
+          aws --endpoint-url "$CLOSECHAT_TEST_S3_ENDPOINT" s3api head-bucket --bucket closechat-ci-primary
+          aws --endpoint-url "$CLOSECHAT_TEST_S3_ENDPOINT" s3api head-bucket --bucket closechat-ci-rotation
       - run: pnpm run test:integration
       - name: 清理 S3 夹具
         if: always()

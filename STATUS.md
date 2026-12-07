@@ -12,6 +12,11 @@
 
 前端布局模块只持久化三个布局字段。工作区离线测试 147 项通过，前端与 API 类型检查通过。隔离浏览器集成夹具已覆盖拖拽、刷新和退出确认，尚未实跑。 维护者使用现有页面复测，反馈导航展开、主题按钮、两处分界线、刷新恢复和退出确认均通过。
 
+## 2026-12-08 CI MinIO PutBucketCors 兼容性修复
+
+容器成功启动并创建两只测试桶；失败点是 `put-bucket-cors` 返回 `NotImplemented`。社区版 MinIO 不实现逐桶 `PutBucketCors`。测试改为向 MinIO 容器显式传入全局 `MINIO_API_CORS_ALLOW_ORIGIN=*`，删除逐桶 CORS API 请求；presigned 浏览器 PUT 仍在真实 Chromium fixture 中验证。为确认桶已建，改用 `head-bucket`。本轮 `git diff --check` 通过；无 Docker CLI，未本地运行容器。
+
+
 ## 2026-12-08 CI MinIO 健康检查重试修复
 
 容器镜像已拉取且创建容器成功；失败发生在 curl 等待 `/minio/health/ready` 时，输出为 exit 56。原检查只重试 connection refused，不重试已接通后服务启动过程中关闭连接的响应。现在 curl 对所有临时错误最多重试 30 次，同时限制单次连接与请求时长；检查最终失败时输出容器日志。容器不再用自动移除参数，保证启动失败日志可读；最终清理步骤强制删除夹具容器。
