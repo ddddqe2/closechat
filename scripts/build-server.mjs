@@ -5,7 +5,7 @@
  * are installed on the target machine. Development keeps running the TypeScript sources.
  */
 import { build } from 'esbuild';
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -24,6 +24,9 @@ const entries = {
   'schema-cli': 'packages/api-server/src/schema-cli.ts',
   'reset-mfa-cli': 'packages/api-server/src/admin/reset-mfa-cli.ts',
 };
+
+// esbuild never deletes stale output; a renamed entry would otherwise stay in the archive.
+rmSync(join(root, 'packages/api-server/dist'), { recursive: true, force: true });
 
 await build({
   absWorkingDir: root,
