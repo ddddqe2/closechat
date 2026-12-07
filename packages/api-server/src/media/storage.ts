@@ -7,7 +7,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { link, mkdir, open, unlink, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { Readable } from 'node:stream';
-import { DeleteObjectCommand, GetObjectCommand, HeadBucketCommand, PutObjectCommand, S3Client, S3ServiceException } from '@aws-sdk/client-s3';
+import { AbortMultipartUploadCommand, CompleteMultipartUploadCommand, CreateMultipartUploadCommand,
+  DeleteObjectCommand, GetObjectCommand, HeadBucketCommand, ListPartsCommand, PutObjectCommand, S3Client,
+  S3ServiceException, UploadPartCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { mediaDataRoot } from '../local-paths.ts';
 import { log } from '../log.ts';
@@ -19,9 +21,19 @@ export interface MediaStore {
   delete(key: string): Promise<void>;
   probe(): Promise<void | 'restricted'>;
   presignPut?(key: string, size: number): Promise<string>;
+  startMultipart?(key: string, size: number): Promise<MultipartTarget>;
+  completeMultipart?(key: string, size: number, uploadId: string): Promise<void>;
+  abortMultipart?(key: string, uploadId: string): Promise<void>;
 }
 
-export interface UploadTarget { key: string; url: string | null; }
+export interface MultipartTarget { uploadId: string; parts: Array<{ number: number; size: number; url: string }> }
+export type UploadTarget = { key: string; url: string | null } | ({ key: string } & MultipartTarget);
+export const multipartThreshold = 8 * 1024 * 1024;
+const multipartPartSize = 5 * 1024 * 1024;
+
+function partLengths(size: number): number[] {
+  return Array.from({ length: Math.ceil(size / multipartPartSize) }, (_, index) => Math.min(multipartPartSize, size - index * multipartPartSize));
+}
 export interface UploadPlan { backendId: string; local: boolean; targets: UploadTarget[] }
 
 export interface MediaBlob {
@@ -190,6 +202,53 @@ export class S3MediaStore implements MediaStore {
     return deliverOnPublicBase(signed, this.publicBase, this.bucket);
   }
 
+  async startMultipart(key: string, size: number): Promise<MultipartTarget> {
+    const object = { Bucket: this.bucket, Key: objectKey(key) };
+    const created = await this.client.send(new CreateMultipartUploadCommand({ ...object, ContentType: 'application/octet-stream' }),
+      { abortSignal: AbortSignal.timeout(cloudTimeout) });
+    if (!created.UploadId) throw new Error('media_multipart_id_missing');
+    const uploadId = created.UploadId;
+    try {
+      const parts = await Promise.all(partLengths(size).map(async (length, index) => {
+        const number = index + 1;
+        const url = await getSignedUrl(this.client, new UploadPartCommand({ ...object, UploadId: uploadId, PartNumber: number, ContentLength: length }),
+          { expiresIn: uploadTtlSeconds, signableHeaders: new Set(['content-length']) });
+        return { number, size: length, url: deliverOnPublicBase(url, this.publicBase, this.bucket) };
+      }));
+      return { uploadId, parts };
+    } catch (error) {
+      await this.abortMultipart(key, uploadId).catch(() => log('media', '分片签名失败后的清理未完成'));
+      throw error;
+    }
+  }
+
+  async completeMultipart(key: string, size: number, uploadId: string): Promise<void> {
+    const object = { Bucket: this.bucket, Key: objectKey(key), UploadId: uploadId };
+    try {
+      // The image size cap fits the full part list in a single response.
+      const listed = await this.client.send(new ListPartsCommand(object), { abortSignal: AbortSignal.timeout(cloudTimeout) });
+      const lengths = partLengths(size);
+      const parts = [...(listed.Parts ?? [])].sort((a, b) => (a.PartNumber ?? 0) - (b.PartNumber ?? 0));
+      if (listed.IsTruncated || parts.length !== lengths.length || parts.some((part, index) =>
+        part.PartNumber !== index + 1 || part.Size !== lengths[index] || !part.ETag)) throw new Error('media_multipart_parts_invalid');
+      await this.client.send(new CompleteMultipartUploadCommand({ ...object,
+        MultipartUpload: { Parts: parts.map(({ PartNumber, ETag }) => ({ PartNumber, ETag })) },
+      }), { abortSignal: AbortSignal.timeout(cloudTimeout) });
+    } catch (error) {
+      // A lost Complete response can leave the final object already assembled. The caller still verifies it.
+      if ((error as { name?: string })?.name !== 'NoSuchUpload') throw error;
+    }
+  }
+
+  async abortMultipart(key: string, uploadId: string): Promise<void> {
+    try {
+      await this.client.send(new AbortMultipartUploadCommand({ Bucket: this.bucket, Key: objectKey(key), UploadId: uploadId }),
+        { abortSignal: AbortSignal.timeout(cloudTimeout) });
+    } catch (error) {
+      if ((error as { name?: string })?.name !== 'NoSuchUpload') throw error;
+    }
+  }
+
   async probe(): Promise<void | 'restricted'> {
     try {
       await this.client.send(new HeadBucketCommand({ Bucket: this.bucket }), { abortSignal: AbortSignal.timeout(3_000) });
@@ -331,16 +390,21 @@ export class MediaStorage {
     return this.local.id;
   }
 
-  async planUpload(keys: readonly string[], sizes: readonly number[]): Promise<UploadPlan> {
+  async planUpload(keys: readonly string[], sizes: readonly number[], allowMultipart = false): Promise<UploadPlan> {
     await this.recoverPrimary();
     if (this.primary && !this.resumeAt && this.primary.presignPut) {
+      const primary = this.primary;
+      const targets: UploadTarget[] = [];
       try {
-        const targets: UploadTarget[] = [];
         for (const [index, key] of keys.entries()) {
-          targets.push({ key, url: await this.primary.presignPut(key, sizes[index]!) });
+          const size = sizes[index]!;
+          targets.push(allowMultipart && size > multipartThreshold && primary.startMultipart
+            ? { key, ...await primary.startMultipart(key, size) }
+            : { key, url: await primary.presignPut!(key, size) });
         }
-        return { backendId: this.primary.id, local: false, targets };
+        return { backendId: primary.id, local: false, targets };
       } catch {
+        await Promise.allSettled(targets.map(target => 'uploadId' in target ? primary.abortMultipart?.(target.key, target.uploadId) : undefined));
         if (++this.failures >= failureThreshold && !this.resumeAt) {
           this.resumeAt = Date.now() + retryAfter;
           log('media', 'S3 连续签名失败，新图片暂写本地');
@@ -348,6 +412,16 @@ export class MediaStorage {
       }
     }
     return { backendId: this.local.id, local: true, targets: keys.map(key => ({ key, url: null })) };
+  }
+
+  async completeMultipart(backendId: string, key: string, size: number, uploadId: string): Promise<void> {
+    if (this.primary?.id !== backendId || !this.primary.completeMultipart) throw new Error('media_backend_is_read_only');
+    await this.primary.completeMultipart(key, size, uploadId);
+  }
+
+  async abortMultipart(backendId: string, key: string, uploadId: string): Promise<void> {
+    if (this.primary?.id !== backendId || !this.primary.abortMultipart) throw new Error('media_backend_is_read_only');
+    await this.primary.abortMultipart(key, uploadId);
   }
 
   isLocal(backendId: string): boolean {

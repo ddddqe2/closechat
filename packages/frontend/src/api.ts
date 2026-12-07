@@ -85,12 +85,14 @@ export interface Conversation {
   presence: 'online' | 'offline' | 'unknown';
 }
 
+type ImageUploadTarget = { size: number } & ({ url: string } | { parts: Array<{ number: number; size: number; url: string }> });
+
 export interface ImageUploadTicket {
   media_id: string;
   key: string;
   key_prefix: string;
   mode: 's3' | 'local';
-  uploads: { original: { url: string; size: number }; preview: { url: string; size: number } };
+  uploads: Record<'original' | 'preview', ImageUploadTarget>;
 }
 
 export interface HistoryMessage {
@@ -198,20 +200,21 @@ export const api = {
   friendAction: (action: 'request' | 'accept' | 'reject' | 'remove', username: string) => send<{ status: string }>(EP.friends[action], { username }),
   conversations: () => call<{ conversations: Conversation[] }>(EP.conversations.list),
   openConversation: (username: string) => send<{ conversation_id: string; conversation: Conversation | null }>(EP.conversations.open, { username }),
-  initImage: (conversationId: string, input: { width: number; height: number; original: { size: number }; preview: { size: number } }) =>
-    send<ImageUploadTicket>(EP.media.uploadInit(conversationId), {
-      width: input.width, height: input.height, variants: { original: input.original, preview: input.preview },
-    }),
-  async uploadImagePart(ticket: ImageUploadTicket, variant: 'original' | 'preview', bytes: Blob): Promise<void> {
-    const target = ticket.uploads[variant];
-    const local = !/^https?:/i.test(target.url);
+  initImage: (conversationId: string, input: { width: number; height: number; original: { size: number }; preview: { size: number } }, signal?: AbortSignal) =>
+    call<ImageUploadTicket>(EP.media.uploadInit(conversationId), { method: 'POST', body: JSON.stringify({
+      width: input.width, height: input.height, variants: { original: input.original, preview: input.preview }, multipart: true,
+    }), signal: signal ?? null }),
+  async putImageBytes(url: string, bytes: Blob, signal?: AbortSignal): Promise<void> {
+    const local = !/^https?:\/\//i.test(url);
     const headers = new Headers({ 'content-type': 'application/octet-stream' });
     if (local && accessToken) headers.set('authorization', 'Bearer ' + accessToken);
-    const response = await fetch(target.url, { method: 'PUT', body: bytes, headers, ...(local ? { credentials: 'same-origin' } : {}) });
+    const timeout = AbortSignal.timeout(60_000);
+    const response = await fetch(url, { method: 'PUT', body: bytes, headers,
+      credentials: local ? 'same-origin' : 'omit', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     if (!response.ok) throw new ApiError('image_upload_failed', response.status, '图片上传失败');
   },
-  completeImage: (mediaId: string, sha256: { original: string; preview: string }) =>
-    send<ImageAttachment>(EP.media.uploadComplete(mediaId), { sha256 }),
+  completeImage: (mediaId: string, sha256: { original: string; preview: string }, signal?: AbortSignal) =>
+    call<ImageAttachment>(EP.media.uploadComplete(mediaId), { method: 'POST', body: JSON.stringify({ sha256 }), signal: signal ?? null }),
   uploadImage: (conversationId: string, file: Blob, signal?: AbortSignal) => call<ImageAttachment>(EP.media.upload(conversationId), {
     method: 'POST', body: file, headers: { 'content-type': 'application/octet-stream' }, ...(signal ? { signal } : {}),
   }),

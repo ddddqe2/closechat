@@ -262,7 +262,7 @@ export function ChatComposer({ conversationId, isFriend, canSend, blockedReason,
       const media: NonNullable<MessageContent['inline_media']> = [];
       for (const { image, offset } of placements) {
         if (!image.uploaded) {
-          try { image.uploaded = await prepareAndUploadImage(conversationId, image.file); }
+          try { image.uploaded = await prepareAndUploadImage(conversationId, image.file, controller.signal); }
           catch (error) {
             if (controller.signal.aborted) return;
             if (error instanceof ApiError && error.status === 401) throw error;

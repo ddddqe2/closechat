@@ -2,7 +2,7 @@
  * 浏览器先把图片编码成 WebP，再用每张图片独立的 AES-256-GCM 密钥加密。
  * S3 模式直接 PUT 到预签地址，本地模式 PUT 到同源媒体端点；服务端只验证密文大小与摘要。
  */
-import { api, type ImageUploadTicket } from './api.ts';
+import { api, ApiError, type ImageUploadTicket } from './api.ts';
 import type { ImageAttachment } from '@closechat/shared/protocol';
 
 const maxPixels = 24_000_000;
@@ -36,7 +36,7 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return [...digest].map(value => value.toString(16).padStart(2, '0')).join('');
 }
 
-async function encrypt(keyBase64: string, objectKey: string, plaintext: ArrayBuffer): Promise<{ envelope: Blob; sha256: string }> {
+export async function encryptImageVariant(keyBase64: string, objectKey: string, plaintext: ArrayBuffer): Promise<{ envelope: Blob; sha256: string }> {
   const raw = bytesOf(keyBase64);
   const key = await crypto.subtle.importKey('raw', raw as unknown as BufferSource, { name: 'AES-GCM' }, false, ['encrypt']);
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -53,7 +53,44 @@ async function encrypt(keyBase64: string, objectKey: string, plaintext: ArrayBuf
   return { envelope: new Blob([envelope], { type: 'application/octet-stream' }), sha256: await sha256Hex(envelope) };
 }
 
-export async function prepareAndUploadImage(conversationId: string, file: File): Promise<ImageAttachment> {
+export async function uploadImageVariants(ticket: ImageUploadTicket, blobs: Record<'original' | 'preview', Blob>, signal?: AbortSignal) {
+  const transfers = (['original', 'preview'] as const).flatMap(variant => {
+    const target = ticket.uploads[variant];
+    const body = blobs[variant];
+    if (target.size !== body.size) throw new Error('image_upload_size_mismatch');
+    if ('url' in target) return [{ url: target.url, body, retry: false }];
+    let offset = 0;
+    const parts = target.parts.map(({ number, size, url }, index) => {
+      if (number !== index + 1 || !Number.isSafeInteger(size) || size <= 0 || !/^https?:\/\//i.test(url)) throw new Error('image_upload_parts_invalid');
+      const part = body.slice(offset, offset + size);
+      offset += size;
+      return { url, body: part, retry: true };
+    });
+    if (offset !== body.size) throw new Error('image_upload_size_mismatch');
+    return parts;
+  });
+  const abort = new AbortController();
+  const combined = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
+  let cursor = 0;
+  const worker = async () => {
+    while (!combined.aborted && cursor < transfers.length) {
+      const transfer = transfers[cursor++]!;
+      for (let attempt = 1; ; attempt++) {
+        try { await api.putImageBytes(transfer.url, transfer.body, combined); break; }
+        catch (error) {
+          const retryable = !(error instanceof ApiError) || error.status === 408 || error.status === 429 || error.status >= 500;
+          if (!transfer.retry || !retryable || attempt === 3 || combined.aborted) { abort.abort(error); return; }
+          await new Promise(resolve => setTimeout(resolve, attempt * 200));
+          if (combined.aborted) return;
+        }
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, transfers.length) }, worker));
+  combined.throwIfAborted();
+}
+
+export async function prepareAndUploadImage(conversationId: string, file: File, signal?: AbortSignal): Promise<ImageAttachment> {
   if (file.size > maxInputBytes) throw new Error('图片过大，请选择 10 MiB 以内的图片');
   const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' }).catch(() => null);
   if (!bitmap || bitmap.width * bitmap.height > maxPixels) {
@@ -67,16 +104,13 @@ export async function prepareAndUploadImage(conversationId: string, file: File):
       width: original.width, height: original.height,
       original: { size: original.blob.size + envelopeHeader },
       preview: { size: preview.blob.size + envelopeHeader },
-    });
+    }, signal);
     const [sealedOriginal, sealedPreview] = await Promise.all([
-      encrypt(ticket.key, ticket.key_prefix + '/original.enc', await original.blob.arrayBuffer()),
-      encrypt(ticket.key, ticket.key_prefix + '/preview.enc', await preview.blob.arrayBuffer()),
+      encryptImageVariant(ticket.key, ticket.key_prefix + '/original.enc', await original.blob.arrayBuffer()),
+      encryptImageVariant(ticket.key, ticket.key_prefix + '/preview.enc', await preview.blob.arrayBuffer()),
     ]);
-    await Promise.all([
-      api.uploadImagePart(ticket, 'original', sealedOriginal.envelope),
-      api.uploadImagePart(ticket, 'preview', sealedPreview.envelope),
-    ]);
-    return await api.completeImage(ticket.media_id, { original: sealedOriginal.sha256, preview: sealedPreview.sha256 });
+    await uploadImageVariants(ticket, { original: sealedOriginal.envelope, preview: sealedPreview.envelope }, signal);
+    return await api.completeImage(ticket.media_id, { original: sealedOriginal.sha256, preview: sealedPreview.sha256 }, signal);
   } finally {
     bitmap.close();
   }

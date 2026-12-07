@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { createPool } from 'mysql2/promise';
@@ -12,7 +12,7 @@ import { EP } from '@closechat/shared/endpoints';
 import { createAdmissionRedis, AdmissionLimiter } from '../src/rate-limit.ts';
 import { createCredentialVerifier, registerAccount } from '../src/registration.ts';
 import { ChatImages } from '../src/media/images.ts';
-import { LocalMediaStore, MediaStorage, S3MediaStore } from '../src/media/storage.ts';
+import { LocalMediaStore, MediaStorage, S3MediaStore, multipartThreshold } from '../src/media/storage.ts';
 import { ChatSessions } from '../src/session.ts';
 import { MySqlChatStore } from '../src/mysql-store.ts';
 import { openConversation } from '../src/social.ts';
@@ -20,6 +20,8 @@ import { readHistoryWindow, resolveHistoryQuery } from '@closechat/shared/chat-s
 import type { ImageAttachment } from '@closechat/shared/protocol';
 import sharp from 'sharp';
 import { verifyChatBrowser } from './chat.browser-fixture.ts';
+import type { ImageUploadTicket } from '../../frontend/src/api.ts';
+import { encryptImageVariant, uploadImageVariants } from '../../frontend/src/image-upload.ts';
 
 const urls = {
   business: process.env.CLOSECHAT_TEST_DATABASE_URL,
@@ -210,6 +212,53 @@ test('schema source is replayable and supports registration transactions', { ski
         await firstRouter.start();
         mediaTest.after(() => firstRouter.close());
         active = makeImages(firstRouter);
+        // Lossless noise exercises multipart independently of the browser encoder's compression ratio.
+        const width = 2000;
+        const height = 1650;
+        const large = await sharp(randomBytes(width * height * 3), { raw: { width, height, channels: 3 } }).webp({ lossless: true }).toBuffer();
+        const small = await sharp(source).resize({ width: 512 }).webp().toBuffer();
+        const originalSize = large.length + 29;
+        assert.ok(originalSize > multipartThreshold && originalSize <= 10 * 1024 * 1024 + 29, 'fixture ciphertext length ' + originalSize);
+        const postJson = (path: string, body: unknown) => fetch('http://127.0.0.1:' + endpoint.port + path, {
+          method: 'POST', headers: { authorization: 'Bearer ' + credentials.get(owner)!.token, 'content-type': 'application/json' },
+          body: JSON.stringify(body), signal: AbortSignal.timeout(25_000),
+        });
+        const init = await postJson(EP.media.uploadInit(conversationId), { width, height, multipart: true,
+          variants: { original: { size: originalSize }, preview: { size: small.length + 29 } } });
+        assert.equal(init.status, 201);
+        const ticket = (await init.json() as { data: ImageUploadTicket }).data;
+        assert.equal(ticket.mode, 's3');
+        assert.ok('parts' in ticket.uploads.original && 'url' in ticket.uploads.preview);
+        assert.deepEqual(ticket.uploads.original.parts.map(part => part.size), [5 * 1024 * 1024, originalSize - 5 * 1024 * 1024]);
+        for (const url of [...ticket.uploads.original.parts.map(part => part.url), ticket.uploads.preview.url]) {
+          assert.equal(new URL(url).origin, testS3);
+        }
+        const [largeSealed, smallSealed] = await Promise.all([
+          encryptImageVariant(ticket.key, ticket.key_prefix + '/original.enc', Uint8Array.from(large).buffer),
+          encryptImageVariant(ticket.key, ticket.key_prefix + '/preview.enc', Uint8Array.from(small).buffer),
+        ]);
+        await uploadImageVariants(ticket, { original: largeSealed.envelope, preview: smallSealed.envelope });
+        const complete = await postJson(EP.media.uploadComplete(ticket.media_id), {
+          sha256: { original: largeSealed.sha256, preview: smallSealed.sha256 },
+        });
+        assert.equal(complete.status, 200);
+        const completed = (await complete.json() as { data: ImageAttachment }).data;
+        assert.equal(completed.id, ticket.media_id);
+        await sendMedia(completed, 'multipart', 'large direct image');
+        const peerPreview = await request(EP.media.object(ticket.media_id, 'preview'), peer);
+        assert.equal(peerPreview.status, 200);
+        assert.deepEqual(Buffer.from(await peerPreview.arrayBuffer()), small);
+
+        const abandonedKey = ticket.key_prefix + '/abandoned.enc';
+        const abandoned = await first.startMultipart(abandonedKey, originalSize);
+        try {
+          await assert.rejects(first.completeMultipart(abandonedKey, originalSize, abandoned.uploadId), /media_multipart_parts_invalid/);
+        } finally {
+          await first.abortMultipart(abandonedKey, abandoned.uploadId);
+        }
+        await first.abortMultipart(abandonedKey, abandoned.uploadId);
+        assert.equal(await first.get(abandonedKey, originalSize), null);
+
         const s3Image = await upload();
         await sendMedia(s3Image, 'primary', '');
         active = makeImages(new MediaStorage(localStore, next, [first]));

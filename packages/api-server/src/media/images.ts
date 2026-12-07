@@ -12,14 +12,14 @@ import type { MessageStore } from '@closechat/shared/chat-store';
 import type { AdmissionLimiter } from '../rate-limit.ts';
 import type { AccessClaims } from '../session.ts';
 import { log } from '../log.ts';
-import type { MediaStorage } from './storage.ts';
+import type { MediaStorage, UploadTarget } from './storage.ts';
 
 const maxPixels = 24_000_000;
 const stagedLifetimeMs = 60 * 60 * 1000;
 const uploadPattern = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
 const variants = ['original', 'preview'] as const;
 type Variant = typeof variants[number];
-type VariantInfo = { size: number; sha256: string };
+type VariantInfo = { size: number; sha256: string; uploadId?: string };
 interface Descriptor {
   attachment: ImageAttachment;
   variants: Record<Variant, VariantInfo>;
@@ -162,7 +162,7 @@ export class ChatImages {
 
   private async cleanExpired(): Promise<void> {
     const [rows] = await this.pool.execute(
-      'SELECT BIN_TO_UUID(media_id) AS id, backend_id, key_prefix FROM media_objects WHERE message_seq IS NULL AND expires_at <= UTC_TIMESTAMP(3) ORDER BY expires_at LIMIT 20',
+      'SELECT BIN_TO_UUID(media_id) AS id, backend_id, key_prefix, descriptor FROM media_objects WHERE message_seq IS NULL AND expires_at <= UTC_TIMESTAMP(3) ORDER BY expires_at LIMIT 20',
     );
     const results = await Promise.allSettled((rows as Array<Location & { id: string }>).map(async (row) => {
       const [claim] = await this.pool.execute<ResultSetHeader>(
@@ -170,6 +170,11 @@ export class ChatImages {
         [row.id],
       );
       if (!claim.affectedRows) return;
+      const descriptor: Descriptor = typeof row.descriptor === 'string' ? JSON.parse(row.descriptor) : row.descriptor;
+      await Promise.all(variants.map(variant => {
+        const uploadId = descriptor.variants[variant].uploadId;
+        return uploadId ? this.storage.abortMultipart(row.backend_id, keyFor(row.key_prefix, variant), uploadId) : undefined;
+      }));
       await this.storage.discard(row.backend_id, variants.map(variant => keyFor(row.key_prefix, variant)));
       await this.pool.execute('DELETE FROM media_objects WHERE media_id = UUID_TO_BIN(?) AND message_seq IS NULL AND expires_at <= UTC_TIMESTAMP(3)', [row.id]);
     }));
@@ -219,6 +224,7 @@ export class ChatImages {
         log('media', '媒体请求失败', { request: String(ctx.state.requestId) });
         throw error;
       }
+      if (first === 'uploads') log('media', '上传请求被拒绝', { request: String(ctx.state.requestId), stage: third ?? 'relay', code: error.message });
       ctx.status = error.status;
       ctx.body = { code: error.message, message: error.message, data: null, request_id: ctx.state.requestId };
       return true;
@@ -265,19 +271,29 @@ export class ChatImages {
       },
     };
     const plan = await this.storage.planUpload(variants.map(variant => keyFor(keyPrefix, variant)),
-      variants.map(variant => variant === 'original' ? originalSize : previewSize));
-    await this.pool.execute<ResultSetHeader>(
-      'INSERT INTO media_objects (media_id, conversation_id, owner_id, backend_id, key_prefix, descriptor, expires_at) VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?, ?, ?, UTC_TIMESTAMP(3) + INTERVAL ? MICROSECOND)',
-      [id, conversationId, claims.sub, plan.backendId, keyPrefix, JSON.stringify(descriptor), stagedLifetimeMs * 1000],
-    );
-    return {
-      media_id: id, key: fileKey.toString('base64'), key_prefix: keyPrefix,
-      mode: plan.local ? 'local' : 's3',
-      uploads: {
-        original: { url: plan.targets[0]!.url ?? EP.media.uploadPart(id, 'original'), size: originalSize },
-        preview: { url: plan.targets[1]!.url ?? EP.media.uploadPart(id, 'preview'), size: previewSize },
-      },
-    };
+      [originalSize, previewSize], body.multipart === true);
+    function uploadFor(variant: Variant, target: UploadTarget) {
+      const size = descriptor.variants[variant].size;
+      if ('uploadId' in target) {
+        descriptor.variants[variant].uploadId = target.uploadId;
+        return { size, parts: target.parts };
+      }
+      return { size, url: target.url ?? EP.media.uploadPart(id, variant) };
+    }
+    const uploads = { original: uploadFor('original', plan.targets[0]!), preview: uploadFor('preview', plan.targets[1]!) };
+    try {
+      await this.pool.execute<ResultSetHeader>(
+        'INSERT INTO media_objects (media_id, conversation_id, owner_id, backend_id, key_prefix, descriptor, expires_at) VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?, ?, ?, UTC_TIMESTAMP(3) + INTERVAL ? MICROSECOND)',
+        [id, conversationId, claims.sub, plan.backendId, keyPrefix, JSON.stringify(descriptor), stagedLifetimeMs * 1000],
+      );
+    } catch (error) {
+      await Promise.allSettled(plan.targets.map(target => 'uploadId' in target
+        ? this.storage.abortMultipart(plan.backendId, target.key, target.uploadId).catch(() => log('media', '未登记的分片上传清理失败')) : undefined));
+      throw error;
+    }
+    log('media', '已签发图片上传', { request: String(ctx.state.requestId), media: id,
+      mode: plan.local ? 'local' : plan.targets.some(target => 'uploadId' in target) ? 's3_multipart' : 's3_put' });
+    return { media_id: id, key: fileKey.toString('base64'), key_prefix: keyPrefix, mode: plan.local ? 'local' : 's3', uploads };
   }
 
   private async complete(ctx: Context, claims: AccessClaims, mediaId: string): Promise<ImageAttachment> {
@@ -296,9 +312,14 @@ export class ChatImages {
     const fileKey = descriptor.key
       ? openVariant(this.key, 'media-key/' + mediaId, Buffer.from(descriptor.key, 'base64')) : this.key;
     const hashesFor: Record<Variant, string> = { original: originalHash, preview: previewHash };
+    if (descriptor.ready) {
+      if (variants.some(variant => descriptor.variants[variant].sha256 !== hashesFor[variant])) throw new UploadError(409, 'invalid_request');
+      return descriptor.attachment;
+    }
     for (const variant of variants) {
       const key = keyFor(row.key_prefix, variant);
       const info = descriptor.variants[variant];
+      if (info.uploadId) await this.storage.completeMultipart(row.backend_id, key, info.size, info.uploadId);
       const bytes = await this.storage.get(row.backend_id, key, info.size, hashesFor[variant]);
       if (!bytes) throw new UploadError(404, 'not_found');
       const plain = await sharp(openVariant(fileKey, key, bytes), { failOn: 'warning', limitInputPixels: maxPixels }).metadata();
@@ -307,12 +328,16 @@ export class ChatImages {
         throw new UploadError(422, 'invalid_image');
       }
       info.sha256 = hashesFor[variant];
+      delete info.uploadId;
     }
     descriptor.ready = true;
-    await this.pool.execute(
-      'UPDATE media_objects SET descriptor = ? WHERE media_id = UUID_TO_BIN(?) AND message_seq IS NULL',
+    const [updated] = await this.pool.execute<ResultSetHeader>(
+      'UPDATE media_objects SET descriptor = ? WHERE media_id = UUID_TO_BIN(?) AND message_seq IS NULL AND expires_at > UTC_TIMESTAMP(3)',
       [JSON.stringify(descriptor), mediaId],
     );
+    if (!updated.affectedRows) throw new UploadError(404, 'not_found');
+    log('media', '图片上传校验完成', { request: String(ctx.state.requestId), media: mediaId,
+      mode: this.storage.isLocal(row.backend_id) ? 'local' : 's3' });
     return descriptor.attachment;
   }
 
@@ -361,6 +386,8 @@ export class ChatImages {
         await this.storage.discard(backendId, blobs.map(blob => blob.key)).catch(() => log('media', '未登记对象清理失败'));
         throw error;
       }
+      log('media', '图片经服务端上传', { request: String(ctx.state.requestId), media: id,
+        backend: this.storage.isLocal(backendId) ? 'local' : 's3' });
       return attachment;
     } finally {
       this.activeUploads--;

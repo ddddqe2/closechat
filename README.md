@@ -28,7 +28,7 @@ closechat/
 ```powershell
 pnpm install
 pnpm run dev            # 两个端口：聊天 17880 · 管理 17883（各自含页面、API 与热更新）
-pnpm run check          # 工作区校验 + 93 项测试（无需数据库）
+pnpm run check          # 工作区校验 + 测试（无需数据库）
 ```
 
 数据库、密钥、结构同步与两个服务入口见 [docs/05](docs/operations/05-数据库结构与运维.md)、

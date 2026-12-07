@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { deliverOnPublicBase, LocalMediaStore, MediaStorage, S3MediaStore, type MediaStore } from '../../packages/api-server/src/media/storage.ts';
 
-import { api } from '../../packages/frontend/src/api.ts';
+import { uploadImageVariants } from '../../packages/frontend/src/image-upload.ts';
+import { api, ApiError } from '../../packages/frontend/src/api.ts';
 
 const key = 'media/2026-12/42/019adbbe-5100-7000-8000-000000000042/original.enc';
 const previewKey = key.replace('original', 'preview');
@@ -23,7 +24,7 @@ test('image initialization sends both ciphertext sizes under variants', async t 
   const [url, init] = request.mock.calls[0]!.arguments as unknown as [string, RequestInit];
   assert.match(url, /\/media\/uploads\/fixture-conversation\/init$/u);
   assert.equal(init.method, 'POST');
-  assert.deepEqual(JSON.parse(String(init.body)), { width: 120, height: 90, variants: sizes });
+  assert.deepEqual(JSON.parse(String(init.body)), { width: 120, height: 90, variants: sizes, multipart: true });
 });
 
 test('signed delivery swaps only the public host and bucket prefix', () => {
@@ -47,6 +48,30 @@ test('presigned PUT signs the source endpoint and delivers the custom domain', a
   assert.equal(new URL(await pathStore.presignPut(key, 128)).pathname.startsWith('/eee111111/media/'), true);
 });
 
+test('multipart uploads run in parallel and retry only the failed slice', async t => {
+  const calls: Array<[string, string]> = [];
+  let inFlight = 0;
+  let peak = 0;
+  const origin = 'https://s3.invalid';
+  t.mock.method(api, 'putImageBytes', async (url: string, body: Blob) => {
+    peak = Math.max(peak, ++inFlight);
+    try {
+      calls.push([url, await body.text()]);
+      if (url.endsWith('/part-2') && calls.filter(([value]) => value === url).length === 1) {
+        throw new ApiError('image_upload_failed', 503, 'fixture retry');
+      }
+    } finally { inFlight--; }
+  });
+  await uploadImageVariants({ media_id: 'fixture', key: '', key_prefix: '', mode: 's3', uploads: {
+    original: { size: 5, parts: [{ number: 1, size: 3, url: origin + '/part-1' }, { number: 2, size: 2, url: origin + '/part-2' }] },
+    preview: { size: 1, url: origin + '/preview' },
+  } }, { original: new Blob(['abcde']), preview: new Blob(['p']) });
+  assert.equal(peak, 3);
+  assert.deepEqual(calls.filter(([url]) => url.endsWith('/part-1')), [[origin + '/part-1', 'abc']]);
+  assert.deepEqual(calls.filter(([url]) => url.endsWith('/part-2')), [[origin + '/part-2', 'de'], [origin + '/part-2', 'de']]);
+  assert.deepEqual(calls.filter(([url]) => url.endsWith('/preview')), [[origin + '/preview', 'p']]);
+});
+
 function remote(id: string) {
   const objects = new Map<string, Buffer>();
   const control = { unavailable: false, failPreview: false, reads: 0, writes: 0 };
@@ -63,6 +88,30 @@ function remote(id: string) {
   };
   return { store, control, objects };
 }
+
+test('only capable clients get multipart tickets and an incomplete plan aborts its sessions', async () => {
+  const bucket = remote('fixture-s3').store;
+  const calls: string[] = [];
+  let failPreview = false;
+  bucket.presignPut = async objectKey => {
+    calls.push('put:' + objectKey);
+    if (failPreview && objectKey === previewKey) throw new Error('fixture signing failure');
+    return 'https://s3.invalid/single';
+  };
+  bucket.startMultipart = async objectKey => {
+    calls.push('start:' + objectKey);
+    return { uploadId: 'fixture-upload', parts: [] };
+  };
+  bucket.abortMultipart = async (objectKey, uploadId) => { calls.push('abort:' + objectKey + ':' + uploadId); };
+  const storage = new MediaStorage(new LocalMediaStore(tmpdir()), bucket);
+  const threshold = 8 * 1024 * 1024;
+  await storage.planUpload([key], [threshold + 1]);
+  await storage.planUpload([key], [threshold], true);
+  failPreview = true;
+  const fallback = await storage.planUpload([key, previewKey], [threshold + 1, 123], true);
+  assert.equal(fallback.local, true);
+  assert.deepEqual(calls, ['put:' + key, 'put:' + key, 'start:' + key, 'put:' + previewKey, 'abort:' + key + ':fixture-upload']);
+});
 
 test('media keeps old positions after adding a bucket, rotating it and falling back on write', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'closechat-media-'));
