@@ -100,13 +100,18 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   const browser = await chromium.launch();
   t.after(() => browser.close());
 
-  const login = async (user: typeof sender, width: number): Promise<Page> => {
-    const page = await browser.newPage({ viewport: { width, height: 780 }, reducedMotion: 'reduce' });
+  const submitLogin = async (page: Page, username: string, credential: string): Promise<void> => {
     page.setDefaultTimeout(15_000);
     await page.goto(base + '/login');
-    await page.getByLabel('用户名').fill(user.name);
-    await page.getByLabel('密码', { exact: true }).fill(password);
-    await page.getByRole('button', { name: '登录', exact: true }).click();
+    const form = page.locator('form');
+    // Fluent renders the required marker inside the label used by getByLabel.
+    await form.getByLabel(/^用户名\s*\*?$/u).fill(username);
+    await form.getByLabel(/^密码\s*\*?$/u).fill(credential);
+    await form.getByRole('button', { name: '登录', exact: true }).click();
+  };
+  const login = async (user: typeof sender, width: number): Promise<Page> => {
+    const page = await browser.newPage({ viewport: { width, height: 780 }, reducedMotion: 'reduce' });
+    await submitLogin(page, user.name, password);
     await page.getByRole('button', { name: '稍后再说，先进入聊天' }).click();
     const name = users.find(entry => entry.id !== user.id)!.name;
     await page.getByText(name, { exact: true }).first().click();
@@ -114,10 +119,7 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
     return page;
   };
   const bad = await browser.newPage({ viewport: { width: 960, height: 780 }, reducedMotion: 'reduce' });
-  await bad.goto(base + '/login');
-  await bad.getByLabel('用户名').fill(sender.name);
-  await bad.getByLabel('密码', { exact: true }).fill('wrong password');
-  await bad.getByRole('button', { name: '登录', exact: true }).click();
+  await submitLogin(bad, sender.name, 'wrong password');
   await bad.getByText('登录失败').waitFor();
   await bad.close();
 
