@@ -36,6 +36,7 @@ const page_html = `<!doctype html><meta charset="utf-8">
 </form>
 <div id="toasts"><div id="live" aria-live="assertive">登录失败用户名或密码不正确</div><div class="toast-title">登录失败</div></div>
 <div id="list" aria-label="消息历史"></div>
+<div role="region" aria-label="会话列表"><span>图前</span></div>
 <div id="composer"><div id="split" role="separator" tabindex="0" aria-label="调整会话列表宽度"></div></div>
 <div id="bubble" aria-haspopup="menu"><span>图前</span><div data-media-preview><img alt="a"></div><span>图间</span><div data-media-preview><img alt="b"></div><span>图后</span></div>
 <dialog id="viewer" aria-label="聊天图片"><button aria-label="放大">+</button><img alt="聊天图片大图" width="200" height="25" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="></dialog>
@@ -151,6 +152,27 @@ check('viewport poll survives an async render', async page => {
     await new Promise(r => setTimeout(r, 40));
   }
   assert(visible, 'no row intersected the viewport after settling');
+});
+
+check('synthetic paste carries files', async page => {
+  const result = await page.locator('#bubble').evaluate((node, base64) => {
+    const bytes = Uint8Array.from(atob(base64), ch => ch.charCodeAt(0));
+    const data = new DataTransfer();
+    data.items.add(new File([bytes], 'clipboard.png', { type: 'image/png' }));
+    let seen = -1;
+    node.addEventListener('paste', event => { seen = event.clipboardData.files.length; }, { once: true });
+    node.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+    return { seen, viaInitDict: (() => { const event = new Event('paste'); Object.defineProperty(event, 'clipboardData', { value: data }); return event.clipboardData.files.length; })() };
+  }, 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==');
+  assert(result.seen === 1, 'ClipboardEvent files: ' + JSON.stringify(result));
+});
+
+check('duplicate text across list and message needs a scoped locator', async page => {
+  let ambiguous = false;
+  try { await page.getByText('图前', { exact: true }).waitFor({ timeout: 500 }); } catch { ambiguous = true; }
+  assert(ambiguous, 'conversation preview and bubble text no longer collide; the fixture can drop scoping');
+  const scoped = await page.locator('#bubble').getByText('图前', { exact: true }).count();
+  assert(scoped === 1, 'scoped locator resolved to ' + scoped);
 });
 
 check('media frame keeps an extreme ratio and crops', async page => {

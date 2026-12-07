@@ -167,6 +167,21 @@ node packages/api-server/src/admin/admin-server.ts      # 127.0.0.1:17883，直�
 
 ## 集成测试（需真实服务）
 
+没有 Docker 时，可以在 WSL 里装 MySQL 8 当测试库；Redis 用本机实例，浏览器用已安装的 Edge。先建三个空库与账号，然后：
+
+```powershell
+$env:CLOSECHAT_TEST_DATABASE_URL='mysql://fixture:pw@127.0.0.1:3306/closechat_test'
+$env:CLOSECHAT_TEST_KEY_DATABASE_URL='mysql://fixture:pw@127.0.0.1:3306/closechat_keys_test'
+$env:CLOSECHAT_TEST_AUDIT_DATABASE_URL='mysql://fixture:pw@127.0.0.1:3306/closechat_audit_test'
+$env:CLOSECHAT_TEST_REDIS_URL='redis://127.0.0.1:6379/15'
+$env:CLOSECHAT_TEST_BROWSER='1'
+$env:CLOSECHAT_TEST_BROWSER_CHANNEL='msedge'
+pnpm run test:integration
+```
+
+每次运行前重建这三个库，否则邀请码摘要会撞唯一键。浏览器用例会打印 `[fixture] ...` 步骤行，卡住时最后一行就是停下的位置。
+
+
 ```powershell
 $env:CLOSECHAT_TEST_DATABASE_URL='mysql://fixture:pw@127.0.0.1:3306/closechat_test'
 $env:CLOSECHAT_TEST_KEY_DATABASE_URL='mysql://fixture:pw@127.0.0.1:3308/closechat_keys_test'
@@ -183,7 +198,7 @@ pnpm run test:integration
 node scripts/check-browser-fixture.mjs
 ```
 
-它用本机浏览器构造与聊天页同形的 DOM，验证夹具依赖的选择器、函数求值、分界线夹取、视口轮询、图片裁切与全屏缩放。它证明夹具与浏览器之间的契约，不证明数据库、存储与业务链路。
+没有内置 Chromium 时，用 `CLOSECHAT_TEST_BROWSER_CHANNEL=msedge` 指定已安装的浏览器（CI 不设这个变量）。脚本用本机浏览器构造与聊天页同形的 DOM，验证夹具依赖的选择器、函数求值、分界线夹取、视口轮询、图片裁切与全屏缩放。它证明夹具与浏览器之间的契约，不证明数据库、存储与业务链路。
 
 ## CI
 

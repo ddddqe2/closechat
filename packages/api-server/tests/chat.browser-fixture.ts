@@ -26,6 +26,8 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   const { pool, store, sessions, limiter, media, conversationId, users } = fixture;
   const [sender, receiver] = users;
   const password = 'fixture chat login only';
+  // 每步留一行，卡住时能直接看出停在哪里。
+  const mark = (label: string) => console.log('[fixture] ' + label);
   const baseline = await store.conversationFor(sender.id, conversationId);
   assert.ok(baseline);
   assert.ok(baseline.last_seq < 128);
@@ -99,7 +101,8 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   const base = 'http://127.0.0.1:' + address.port;
-  const browser = await chromium.launch();
+  // CI uses the bundled Chromium; a workstation without it can point at an installed browser.
+  const browser = await chromium.launch(process.env.CLOSECHAT_TEST_BROWSER_CHANNEL ? { channel: process.env.CLOSECHAT_TEST_BROWSER_CHANNEL } : {});
   t.after(() => browser.close());
 
   const submitLogin = async (page: Page, username: string, credential: string): Promise<void> => {
@@ -125,6 +128,7 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await bad.getByText('登录失败', { exact: true }).waitFor();
   await bad.close();
 
+  mark('login');
   const [desktop, mobile] = await Promise.all([login(sender, 960), login(receiver, 320)]);
   async function waitForWidth(measure: () => Promise<number | null>, expected: number, label: string): Promise<void> {
     let actual = Number.NaN;
@@ -153,6 +157,7 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   const splitHeight = desktop.getByRole('separator', { name: '调整发送区域高度' });
   await fold.waitFor();
   const sidebar = desktop.getByRole('complementary', { name: '导航侧栏' });
+  mark('layout');
   await waitForWidth(sidebarWidth, 62, 'collapsed navigation width');
   const navigationLinks = sidebar.getByRole('navigation', { name: '主导航' }).getByRole('link');
   const scale = await navigationLinks.evaluateAll(links => links.map(link => {
@@ -201,6 +206,7 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   assert.equal(await mobile.getByRole('button', { name: /展开侧栏|折叠侧栏/ }).isVisible(), false);
   const pageErrors: string[] = [];
   for (const page of [desktop, mobile]) page.on('pageerror', error => pageErrors.push(error.message));
+  mark('history');
   const historyResponse = mobile.waitForResponse(response => new URL(response.url()).pathname.endsWith('/messages'));
   await mobile.reload();
   const initialHistory = await historyResponse;
@@ -243,10 +249,12 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
     }
     throw new Error(label + ': viewport stayed empty — ' + JSON.stringify(last));
   }
-  const quote = mobile.getByRole('button', { name: /远端引用锚点/ });
+  mark('quote jump');
+  const quote = list.getByRole('button', { name: /远端引用锚点/ });
   await quote.click();
-  await mobile.getByText('远端引用锚点', { exact: true }).waitFor();
+  await list.getByText('远端引用锚点', { exact: true }).waitFor();
   await assertViewport('far quote leaves rows inside the viewport');
+  mark('pagination');
   for (const [label, cursor] of [['加载更新的消息', 'after_seq'], ['加载更早的消息', 'before_seq']] as const) {
     const response = mobile.waitForResponse(result => new URL(result.url()).searchParams.has(cursor));
     if (cursor === 'after_seq') await mobile.getByRole('button', { name: label }).click();
@@ -255,14 +263,16 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
     await list.and(mobile.locator('[aria-busy="false"]')).waitFor();
     await assertViewport(label);
   }
+  mark('rapid scroll');
   for (const fraction of [0.85, 0.2, 0.65, 0.1, 0.5]) {
     await list.evaluate((list, ratio) => { list.scrollTop = (list.scrollHeight - list.clientHeight) * ratio; }, fraction);
     await assertViewport('rapid scroll at ' + fraction);
   }
   const mounted = await list.locator('[data-seq]').count();
   assert.ok(mounted > 0 && mounted < 90, 'mounted message rows stay bounded: ' + mounted);
+  mark('return to quote');
   await mobile.getByRole('button', { name: '返回引用消息' }).click();
-  await mobile.getByText('第三页回复', { exact: true }).waitFor();
+  await list.getByText('第三页回复', { exact: true }).waitFor();
   await assertViewport('quote return leaves rows inside the viewport');
   const latest = mobile.getByRole('button', { name: '回到最新消息' });
   if (await latest.isVisible()) await latest.click();
@@ -272,6 +282,7 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   let resumePreview: () => void = () => undefined;
   const previewGate = new Promise<void>(resolve => { resumePreview = resolve; });
   await mobile.route('**/api/v1/media/*/preview', async route => { await previewGate; await route.continue(); });
+  const desktopList = desktop.getByLabel('消息历史');
   const editor = desktop.getByRole('textbox', { name: '输入消息' });
   const split = desktop.getByRole('separator', { name: '调整发送区域高度' });
   const originalPane = await desktop.locator('[data-chat-composer]').boundingBox();
@@ -316,6 +327,7 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   assert.equal((await init).status(), 201, 'media initialization must succeed');
   const photoRow = (page: Page) => page.locator('[data-seq]').filter({ has: page.getByText('浏览器图文夹具', { exact: true }) });
   const incomingPhoto = photoRow(mobile);
+  mark('image upload');
   const caption = incomingPhoto.getByText('浏览器图文夹具', { exact: true });
   await incomingPhoto.locator('[data-media-preview]').waitFor();
   desktop.off('response', onUploadResponse);
@@ -333,6 +345,7 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   assert.deepEqual([after?.width, after?.height], [before.width, before.height]);
   await frame.getByRole('button', { name: '查看大图', exact: true }).click();
   await mobile.getByRole('menuitem', { name: '查看大图' }).click();
+  mark('viewer');
   const viewer = mobile.getByRole('dialog', { name: '聊天图片' });
   const full = viewer.getByAltText('聊天图片大图');
   await full.evaluate(image => (image as HTMLImageElement).decode());
@@ -367,17 +380,23 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
     return line && left && right ? Math.max(Math.abs(line.y - left.y), Math.abs(line.y - right.y)) : Number.NaN;
   };
   await waitForNumber(alignment, gap => gap <= 1, 'single-line composer keeps all three controls level');
+  mark('mobile upload');
   await mobile.locator('input[type=file]').setInputFiles({ name: 'phone.png', mimeType: 'image/png', buffer: fixture.image });
   async function assertDraftCrop(preview: ReturnType<Page['getByAltText']>) {
-    const { ratio, fit, position } = await preview.evaluate(async image => {
-      await (image as HTMLImageElement).decode();
-      const bounds = image.getBoundingClientRect();
-      const style = getComputedStyle(image);
-      return { ratio: bounds.width / bounds.height, fit: style.objectFit, position: style.objectPosition };
-    });
-    assert.ok(Math.abs(ratio - 7 / 2) < 0.025);
-    assert.equal(fit, 'cover');
-    assert.equal(position, '50% 50%');
+    let last = { ratio: 0, fit: '', position: '' };
+    for (let attempt = 0; attempt < 60; attempt++) {
+      last = await preview.evaluate(async image => {
+        await (image as HTMLImageElement).decode();
+        const bounds = image.getBoundingClientRect();
+        const style = getComputedStyle(image);
+        return { ratio: bounds.width / bounds.height, fit: style.objectFit, position: style.objectPosition };
+      });
+      if (Math.abs(last.ratio - 7 / 2) < 0.025) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(last.fit, 'cover');
+    assert.equal(last.position, '50% 50%');
+    assert.ok(Math.abs(last.ratio - 7 / 2) < 0.025, 'draft preview ratio ' + last.ratio);
   }
   await assertDraftCrop(mobile.getByLabel('待发送图片').getByAltText('phone.png'));
   assert.equal(await mobileInput.locator('img').count(), 0);
@@ -386,15 +405,15 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   const mobileMixed = desktop.locator('[data-seq]').filter({ has: desktop.getByText('移动端文字在前', { exact: true }) });
   await mobileMixed.locator('[data-media-preview]').waitFor();
   assert.deepEqual(await mobileMixed.getByText('移动端文字在前').evaluate(text => text.nextElementSibling?.hasAttribute('data-media-preview')), true);
+  // Playwright cannot set clipboardData on a synthetic paste event, so build the event in the page.
+  mark('desktop paste');
   const pasteImage = async () => {
-    const transfer = await desktop.evaluateHandle(base64 => {
+    await editor.evaluate((node, base64) => {
       const bytes = Uint8Array.from(atob(base64), ch => ch.charCodeAt(0));
       const data = new DataTransfer();
       data.items.add(new File([bytes], 'clipboard.png', { type: 'image/png' }));
-      return data;
+      node.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
     }, fixture.image.toString('base64'));
-    try { await editor.dispatchEvent('paste', { clipboardData: transfer }); }
-    finally { await transfer.dispose(); }
   };
   await editor.fill('图前');
   await editor.press('End');
@@ -421,13 +440,14 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   assert.equal(await mobile.getByRole('menuitem', { name: '撤回' }).count(), 0);
   await mobile.keyboard.press('Escape');
 
+  mark('middle recall');
   // 撤回中间那条：提示必须落在原气泡的位置，两侧都看得到。
   for (const text of ['中间消息前', '中间消息', '中间消息后']) {
     await desktop.getByRole('textbox', { name: '输入消息' }).fill(text);
     await desktop.getByRole('button', { name: '发送', exact: true }).click();
-    await desktop.getByText(text, { exact: true }).waitFor();
+    await desktopList.getByText(text, { exact: true }).waitFor();
   }
-  await mobile.getByText('中间消息后', { exact: true }).waitFor();
+  await list.getByText('中间消息后', { exact: true }).waitFor();
   const middleRow = desktop.locator('[data-seq]').filter({ has: desktop.getByText('中间消息', { exact: true }) });
   const middleSeq = await middleRow.getAttribute('data-seq');
   assert.ok(middleSeq);
@@ -456,9 +476,10 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await placed('mobile', mobile);
 
   // 刷新走的是 HTTP 历史而不是实时帧，锚点必须同样把提示放回原位。
+  mark('reload');
   await mobile.reload();
   await mobile.getByRole('textbox', { name: '输入消息' }).waitFor();
-  await mobile.getByText('中间消息后', { exact: true }).waitFor();
+  await list.getByText('中间消息后', { exact: true }).waitFor();
   await placed('mobile after reload', mobile);
 
   // 向上滚动后底部快捷入口出现，回到最新消息后消失。
@@ -467,6 +488,7 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await mobile.getByRole('button', { name: '回到最新消息' }).click();
   await mobile.getByRole('button', { name: '回到最新消息' }).waitFor({ state: 'hidden' });
 
+  mark('footer');
   await fixture.pool.execute(
     "UPDATE friends SET status = 'removed' WHERE (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?)) OR (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?))",
     [sender.id, receiver.id, receiver.id, sender.id],

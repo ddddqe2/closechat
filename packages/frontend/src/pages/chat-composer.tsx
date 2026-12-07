@@ -59,11 +59,11 @@ const useStyles = makeStyles({
   ellipsis: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
 });
 
-type DraftImage = { file: File; url: string; onShelf?: boolean; uploaded?: ImageAttachment };
+type DraftImage = { file: File; url: string; onShelf?: boolean; width?: number; height?: number; uploaded?: ImageAttachment };
 
-function sizeDraftPreview(frame: HTMLElement | null, scale: number, image?: HTMLImageElement) {
+function sizeDraftPreview(frame: HTMLElement | null, scale: number, width = 0, height = 0) {
   if (!frame) return;
-  const size = previewSize(image?.naturalWidth ?? 0, image?.naturalHeight ?? 0, scale);
+  const size = previewSize(width, height, scale);
   for (const [name, value] of Object.entries(size)) frame.style.setProperty(name, value);
 }
 
@@ -183,13 +183,23 @@ export function ChatComposer({ conversationId, isFriend, canSend, blockedReason,
       const id = String(++nextImage.current);
       const url = URL.createObjectURL(file);
       imageFiles.current.set(id, { file, url, onShelf: mobile });
-      if (mobile) continue;
-      const chip = document.createElement('span');
-      chip.dataset.draftImage = id;
-      chip.contentEditable = 'false';
+      const chip = mobile ? undefined : document.createElement('span');
+      if (chip) {
+        chip.dataset.draftImage = id;
+        chip.contentEditable = 'false';
+      }
+      // 解码在插入时进行：blob 可能先于挂载完成，只靠 load 事件会漏掉尺寸。
+      void createImageBitmap(file).then(bitmap => {
+        const entry = imageFiles.current.get(id);
+        if (!entry) { bitmap.close(); return; }
+        entry.width = bitmap.width;
+        entry.height = bitmap.height;
+        if (chip) sizeDraftPreview(chip, desktopPreviewScale, bitmap.width, bitmap.height);
+        bitmap.close();
+        if (entry.onShelf) setDraftImages(Array.from(imageFiles.current, ([key, item]) => ({ id: key, image: item })));
+      }).catch(() => undefined);
+      if (!chip) continue;
       const preview = document.createElement('img');
-      sizeDraftPreview(chip, desktopPreviewScale);
-      preview.addEventListener('load', () => sizeDraftPreview(chip, desktopPreviewScale, preview), { once: true });
       preview.src = url;
       preview.alt = file.name || '待发送图片';
       chip.append(preview);
@@ -298,9 +308,8 @@ export function ChatComposer({ conversationId, isFriend, canSend, blockedReason,
     </div> : null}
     {draftImages.length ? <div className={styles.attachmentStrip} aria-label="待发送图片">
       {draftImages.map(({ id, image }, index) => <div key={id} className={styles.attachmentTile} data-shelf-image={image.onShelf || undefined}
-        style={previewSize(0, 0, mobilePreviewScale) as CSSProperties}>
-        <img className={styles.attachmentImage} src={image.url} alt={image.file.name || '待发送图片'}
-          onLoad={event => sizeDraftPreview(event.currentTarget.parentElement, mobilePreviewScale, event.currentTarget)} />
+        style={previewSize(image.width ?? 0, image.height ?? 0, mobilePreviewScale) as CSSProperties}>
+        <img className={styles.attachmentImage} src={image.url} alt={image.file.name || '待发送图片'} />
         <Button className={styles.removeImage} shape="circular" size="small" icon={<DismissRegular />}
           aria-label={'移除第 ' + (index + 1) + ' 张图片'} disabled={uploading} onClick={() => {
             editor.current?.querySelector('[data-draft-image="' + id + '"]')?.remove();

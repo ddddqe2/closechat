@@ -2,6 +2,26 @@
 
 最新一轮写在最前，往下是更早的轮次，判据以最新一轮的证据为准。
 
+## 2026-12-08 本地完整集成首次跑通
+
+本机补上测试依赖后，`pnpm run test:integration` 在本地全绿：3 个用例通过，浏览器用例 11.6 秒完成。做法：WSL 里安装 MySQL 8.0.46（apt 源从 403 的清华镜像改为阿里云，原文件备份为 `/etc/apt/sources.list.closechat-backup`），建 `closechat_test` / `closechat_keys_test` / `closechat_audit_test` 与 `fixture` 账号；Redis 用本机 6379；浏览器用已安装 Edge（`CLOSECHAT_TEST_BROWSER_CHANNEL`）。
+
+这一轮被本地跑通暴露并修掉的问题：
+
+- 合成粘贴事件里 `clipboardData` 被浏览器忽略，改为页面内构造 `ClipboardEvent`。
+- 移动附件条与桌面图片草稿依赖 `load` 事件取尺寸，blob 先于挂载解码完成时会停在 1:1；改为插入时解码拿宽高，几何由数据驱动。
+- 夹具新增 14 个 `[fixture] ...` 步骤行，卡住时直接可定位。
+
+验证：`scripts/check-browser-fixture.mjs` 10 项通过，前端与 API 类型检查、工作区契约、148 项离线测试通过，`git diff --check` 干净，`test:integration` 本地 3/3 通过（无 S3 夹具，S3 分支按预期跳过）。
+
+## 2026-12-08 消息文本定位与本地可验证范围
+
+`getByText` 同时命中会话列表预览与消息气泡，严格模式失败。所有消息文本等待改为在消息历史区域内定位；本地契约检查新增同名文本一条，未限定区域会判失败。
+
+本机验证：`scripts/check-browser-fixture.mjs` 9 项全部通过，前端与 API 类型检查、148 项离线测试通过。
+
+完整隔离集成仍无法在本机运行：本机没有 Docker；WSL 的 apt 源返回 403；MySQL 官方下载返回 403/404；也没有 MinIO。因此数据库、对象存储与真实链路的验证只能由 CI 完成，这一条不再作为“下一步会本地跑”的承诺。夹具新增 `CLOSECHAT_TEST_BROWSER_CHANNEL`（仅本地用，CI 不设），用于在没有内置 Chromium 的机器上指定已安装浏览器。
+
 ## 2026-12-08 密码框没有可访问名称
 
 真实缺陷在组件，不在夹具：`CredentialInput` 在外层 `div` 上截住了 Field 传给控件的 id，密码 `<input>` 没有 id，标签的 `for` 指向不存在的节点，`getByLabel` 与其可访问名称都为空。
