@@ -1,0 +1,835 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CloseChat</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface:#fff; --panel:#f5f5f5; --panel2:#fafafa; --ink:#242424; --muted:#616161;
+    --line:#e0e0e0; --line2:#ededed; --accent:#0f6cbd; --accent-soft:#e7f1fb; --danger:#c42b1c; --ok:#0e700e;
+    --hover:rgba(0,0,0,0.04);
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --surface:#1b1a19; --panel:#242424; --panel2:#2b2a29; --ink:#f5f5f5; --muted:#c7c7c7;
+    --line:#3d3d3d; --line2:#333; --accent:#8ac5ff; --accent-soft:#15324e; --danger:#ff99a4; --ok:#9fd89f;
+    --hover:rgba(255,255,255,0.08);
+  }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; overflow:hidden; font:14px/1.5 "Segoe UI",system-ui,sans-serif; color:var(--ink); background:var(--surface); }
+  body { display:flex; flex-direction:column; }
+  
+  /* 调试工具栏（纯净版，无花哨分隔） */
+  .toolbar { flex:none; display:flex; gap:12px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line); background:var(--panel2); }
+  .toolbar button { font:inherit; padding:4px 10px; border-radius:6px; border:1px solid var(--line); background:var(--surface); color:inherit; cursor:pointer; font-size:12px; }
+  .toolbar button[aria-pressed="true"] { border-color:var(--accent); color:var(--accent); background:var(--accent-soft); }
+  
+  /* 框架布局 */
+  .stage { flex:1; min-height:0; display:flex; justify-content:center; padding:12px; overflow:auto; }
+  .frame { width:var(--frame,960px); max-width:100%; height:min(760px, 100%); display:flex; flex-direction:column; border:1px solid var(--line); border-radius:12px; overflow:hidden; background:var(--surface); }
+  .app { position:relative; flex:1; min-height:0; display:flex; height:100%; width:100%; overflow:hidden; }
+  .side { flex:none; width:240px; background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; }
+  
+  #pane { flex:1; min-width:0; min-height:0; display:flex; height:100%; overflow:hidden; position:relative; }
+  
+  /* 会话列表 */
+  .list { flex:none; width:240px; display:flex; flex-direction:column; min-height:0; border-right:1px solid var(--line); }
+  .list-head { flex:none; display:flex; align-items:center; justify-content:space-between; padding:12px 14px; border-bottom:1px solid var(--line); }
+  .list-body { flex:1; min-height:0; overflow-y:auto; }
+  .item { display:flex; gap:10px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line2); }
+  .avatar { width:32px; height:32px; border-radius:50%; background:var(--accent-soft); color:var(--accent); display:grid; place-items:center; font-size:12px; font-weight:600; flex:none; }
+  
+  /* 聊天主区 */
+  .chat { flex:1; min-width:0; min-height:0; display:flex; flex-direction:column; height:100%; overflow:hidden; }
+  .chat-head { flex:none; display:flex; align-items:center; justify-content:space-between; padding:12px 14px; border-bottom:1px solid var(--line); }
+  
+  /* 拖拽条 */
+  .resizer { flex:none; height:4px; cursor:row-resize; background:transparent; z-index:10; margin-top:-2px; margin-bottom:-2px; }
+  .resizer:hover { background:var(--accent-soft); }
+  
+  /* 消息列表（绝对防撑爆） */
+  .messages { flex:1; min-height:0; overflow-y:auto; padding:12px 16px; display:flex; flex-direction:column; scroll-behavior:smooth; }
+  .divider { align-self:center; color:var(--muted); font-size:12px; background:var(--panel); padding:1px 8px; border-radius:10px; margin:8px 0; }
+
+  /* 气泡基础 */
+  .bubble-wrap { display:flex; gap:8px; align-items:flex-start; max-width:min(92%,34rem); margin-bottom:12px; }
+  .bubble-wrap.own { align-self:flex-end; flex-direction:row-reverse; }
+  .bubble-stack { display:flex; flex-direction:column; align-items:flex-start; min-width:0; width:fit-content; }
+  .bubble-wrap.own .bubble-stack { align-items:flex-end; }
+  .bubble-avatar { width:32px; height:32px; border-radius:50%; background:var(--accent-soft); color:var(--accent); display:grid; place-items:center; font-size:11px; font-weight:600; flex:none; border:1px solid var(--line2); }
+  
+  .bubble { padding:8px 12px; border-radius:12px; background:var(--panel); white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; font-size:14px; min-width:0; position:relative; display:flex; flex-direction:column; gap:6px; }
+  .bubble.own { background:var(--accent-soft); }
+
+  /* 引用内容块（QQ式极简） */
+  .quoted-content { background:var(--surface); border-radius:4px; padding:6px 10px; font-size:12px; color:var(--muted); cursor:pointer; user-select:none; max-width:100%; display:flex; gap:4px; align-items:center; opacity:0.85;}
+  :root[data-theme="dark"] .quoted-content { background:rgba(0,0,0,0.2); }
+  .quoted-content:hover { opacity:1; }
+  .quoted-name { font-weight:600; flex:none; }
+  .quoted-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+  /* 图片与图文混排 */
+  .image-frame { position:relative; width:min(var(--preview-width), 56cqw); max-width:100%; aspect-ratio:var(--preview-ratio); overflow:hidden; border-radius:6px; background:var(--panel2); }
+  .image-frame img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; opacity:0; }
+  .image-frame img.is-ready { opacity:1; }
+  .chat { container-type:inline-size; }
+  .quoted-content[aria-disabled="true"] { cursor:default; }
+  .bubble.mixed { padding:6px; } /* 图文混排时减少整体 padding，图片撑满 */
+  .bubble.mixed .text-content { padding:4px 6px; }
+
+  /* 悬浮操作区（时间右侧极简图标） */
+  .meta { display:flex; align-items:center; gap:6px; font-size:11px; color:var(--muted); margin-top:4px; user-select:none; }
+  .meta .fail { color:var(--danger); }
+  
+  .msg-actions { display:flex; align-items:center; gap:2px; opacity:0; pointer-events:none; transition:opacity 0.1s; }
+  .bubble-wrap:hover .msg-actions { opacity:1; pointer-events:auto; }
+  .msg-actions button { border:none; background:transparent; cursor:pointer; padding:2px; border-radius:4px; color:var(--muted); display:grid; place-items:center; }
+  .msg-actions button:hover { background:var(--hover); color:var(--ink); }
+  .msg-actions svg { width:12px; height:12px; fill:currentColor; }
+  
+  /* 下拉菜单 */
+  .dropdown-menu { position:absolute; top:100%; background:var(--surface); border:1px solid var(--line); border-radius:6px; box-shadow:0 4px 12px rgba(0,0,0,0.1); padding:4px; display:none; z-index:20; min-width:80px; flex-direction:column; margin-top:4px; }
+  .dropdown-menu.show { display:flex; }
+  .dropdown-menu button { text-align:left; padding:6px 12px; border:none; background:transparent; color:var(--ink); cursor:pointer; border-radius:4px; font-size:13px; width:100%; }
+  .dropdown-menu button:hover { background:var(--hover); }
+
+  /* 高亮动画 */
+  @keyframes highlight-flash { 0% { background-color:rgba(15,108,189,0.2); } 100% { background-color:transparent; } }
+  .highlight { animation:highlight-flash 1.5s ease-out; }
+
+  /* 输入区 */
+  .composer { position:relative; flex:none; border-top:1px solid var(--line); display:flex; flex-direction:column; background:var(--surface); }
+  .composer-toolbar { display:flex; align-items:center; gap:4px; color:var(--muted); padding:8px 12px 0; }
+  .composer-toolbar button { border:none; background:transparent; cursor:pointer; color:inherit; padding:4px; border-radius:4px; display:flex; align-items:center; justify-content:center; }
+  .composer-toolbar button:hover { background:var(--hover); color:var(--ink); }
+  .composer-toolbar svg { width:18px; height:18px; fill:currentColor; }
+  .toolbar-sep { width:1px; height:14px; background:var(--line); margin:0 4px; }
+
+  /* 输入框上方引用预览 */
+  .reply-preview { display:flex; align-items:center; gap:8px; background:var(--panel); border-radius:6px; padding:6px 12px; font-size:12px; margin:8px 12px 0; }
+  .reply-preview .text { color:var(--muted); flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .reply-preview .close-btn { border:none; background:transparent; cursor:pointer; color:var(--muted); padding:0 4px; font-size:14px;}
+  .reply-preview .close-btn:hover { color:var(--ink); }
+
+  /* 输入行 */
+  .composer-row { display:flex; gap:8px; align-items:flex-end; padding:8px 12px 12px; position:relative; }
+  .input { flex:1; min-height:36px; max-height:160px; border:1px solid var(--line); border-radius:8px; padding:8px 12px; background:var(--surface); color:inherit; font:inherit; resize:none; outline:none; overflow-y:auto; line-height:1.4; }
+  .input:focus { border-color:var(--accent); }
+  
+  .mobile-add-btn { display:none; border:none; background:var(--panel); width:32px; height:32px; border-radius:50%; color:var(--muted); font-size:20px; cursor:pointer; align-items:center; justify-content:center; flex:none; margin-bottom:2px; }
+  .composer-side { flex:none; align-self:stretch; display:flex; flex-direction:column; align-items:stretch; gap:4px; }
+  .expand-btn { display:none; align-items:center; justify-content:center; width:100%; height:24px; margin-bottom:auto; padding:0; border:none; border-radius:6px; background:transparent; color:var(--muted); cursor:pointer; }
+  .expand-btn.show { display:flex; }
+  .expand-btn:hover { background:var(--hover); color:var(--ink); }
+  .expand-btn svg { width:14px; height:14px; fill:currentColor; }
+
+  .send { border:none; border-radius:8px; padding:0 16px; height:36px; background:var(--accent); color:#fff; font:inherit; cursor:pointer; flex:none; font-weight:500; transition:opacity .2s; margin-bottom:2px; }
+  .send[disabled] { opacity:.5; cursor:not-allowed; }
+
+  /* 移动端 / 窄屏：由脚本按 frame 实际宽度打 .compact，桌面点 320 也能直接看到移动端形态 */
+  .frame.compact .side,
+  .frame.compact .list { display:none; }
+  .frame.compact .composer-toolbar { display:none; }
+  .frame.compact .composer-row { padding:8px; }
+  .frame.compact .input { padding:8px 10px; font-size:15px; max-height:80px; }
+  .frame.compact .mobile-add-btn { display:flex; }
+  .frame.compact .send { height:36px; padding:0 12px; }
+  .frame.compact .msg-actions { display:none !important; }
+  .frame.compact .reply-preview { margin:4px 8px 0; padding:4px 8px; }
+  .frame.compact .messages { padding:10px 12px; }
+  .frame.compact .bubble { cursor:pointer; -webkit-tap-highlight-color:transparent; }
+  .frame.compact .bubble:active { filter:brightness(0.95); }
+
+  /* “+”开关状态：打开时转成 × */
+  .mobile-add-btn { transition:transform .18s ease, background .18s ease, color .18s ease; }
+  .mobile-add-btn.open { transform:rotate(45deg); background:var(--accent-soft); color:var(--accent); }
+
+  /* 底部操作面板：是输入栏的一部分，撑高输入栏；不悬浮、不加遮罩、不压消息 */
+  .bottom-panel { display:none; flex-direction:column; background:var(--panel2); }
+  .bottom-panel.open { display:flex; }
+  .panel-view { display:none; }
+  .panel-view.show { display:flex; }
+  .panel-attach { gap:8px; padding:10px 12px; }
+  .panel-msg { flex-direction:column; gap:10px; padding:8px 12px 10px; }
+  .panel-quote { display:flex; gap:4px; min-width:0; color:var(--muted); font-size:12px; }
+  .panel-quote .quoted-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .panel-actions { display:flex; gap:8px; }
+  .panel-cell { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; padding:10px 6px; border:1px solid var(--line); border-radius:8px; background:var(--surface); color:var(--ink); font:inherit; font-size:12px; cursor:pointer; }
+  .panel-cell:hover { border-color:var(--accent); color:var(--accent); }
+  .panel-cell svg { width:20px; height:20px; fill:currentColor; color:var(--muted); }
+  .panel-cell:hover svg { color:var(--accent); }
+  .panel-cell.danger { color:var(--danger); }
+  .panel-cell.danger:hover { border-color:var(--danger); }
+  .panel-cell.danger svg { color:var(--danger); }
+  .panel-cell.hide { display:none; }
+  .frame.compact .panel-cell { padding:12px 6px; }
+
+  /* 全屏编辑：独立一层盖住整个应用面，只有内容和右上角的收起 */
+  .editor { position:absolute; inset:0; z-index:60; display:none; flex-direction:column; padding:8px 14px calc(10px + env(safe-area-inset-bottom)); background:var(--surface); }
+  .editor.show { display:flex; }
+  .editor-top { flex:none; display:flex; align-items:center; justify-content:flex-end; gap:10px; min-height:36px; }
+  .editor-reply { display:none; flex:1; min-width:0; gap:4px; padding-left:2px; color:var(--muted); font-size:12px; }
+  .editor-reply .quoted-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .editor-exit { flex:none; width:32px; height:32px; border:none; border-radius:8px; background:transparent; color:var(--muted); cursor:pointer; display:flex; align-items:center; justify-content:center; }
+  .editor-exit:hover { background:var(--hover); color:var(--ink); }
+  .editor-exit svg { width:18px; height:18px; fill:currentColor; }
+  .editor-body { flex:1; min-height:0; width:100%; padding:4px 0 12px; border:none; outline:none; resize:none; background:transparent; color:var(--ink); font:inherit; font-size:15px; line-height:1.7; }
+  .editor-foot { flex:none; display:flex; justify-content:flex-end; padding-top:6px; }
+
+  /* 撤回后的占位 */
+  .bubble.recalled { background:transparent; padding:2px 4px; color:var(--muted); font-size:12px; }
+
+  /* 轻提示 */
+  .toast { position:absolute; left:50%; bottom:92px; z-index:50; transform:translate(-50%,8px); max-width:80%; padding:6px 14px; border-radius:14px; background:rgba(0,0,0,.78); color:#fff; font-size:12px; opacity:0; pointer-events:none; transition:opacity .2s, transform .2s; }
+  .toast.show { opacity:1; transform:translate(-50%,0); }
+</style>
+</head>
+<body>
+
+<div class="toolbar" role="toolbar">
+  <button data-view="chat" aria-pressed="true">聊天</button>
+  <button data-state="default" aria-pressed="true">默认</button>
+  <button data-state="long" aria-pressed="false">长文本</button>
+  <button data-width="320" aria-pressed="false">320</button>
+  <button data-width="960" aria-pressed="true">960</button>
+  <button id="theme" aria-pressed="false">深色</button>
+</div>
+
+<div class="stage">
+  <div class="frame" id="frame">
+    <div class="app">
+      <aside class="side">
+        <div class="brand" style="padding:12px 16px; font-weight:600;">CloseChat</div>
+        <nav class="nav" style="display:flex; flex-direction:column; padding:0 8px;">
+          <a href="#" style="padding:8px 12px; border-radius:8px; background:var(--surface); font-weight:600; text-decoration:none; color:inherit;">消息</a>
+        </nav>
+      </aside>
+      <section id="pane"></section>
+
+      <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+      <div class="editor" id="editor">
+        <div class="editor-top">
+          <div class="editor-reply" id="editor-reply"><span class="quoted-name" id="editor-reply-name"></span><span class="quoted-text" id="editor-reply-text"></span></div>
+          <button class="editor-exit" id="editor-exit" type="button" title="退出全屏" aria-label="退出全屏" onclick="exitEdit()"><svg><use href="#icon-collapse"/></svg></button>
+        </div>
+        <textarea class="editor-body" id="editor-input" placeholder="输入消息..."></textarea>
+        <div class="editor-foot"><button class="send" type="button" onclick="sendFromEditor()">发送</button></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<svg style="display:none;">
+  <symbol id="icon-reply" viewBox="0 0 24 24"><path d="M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z"/></symbol>
+  <symbol id="icon-more" viewBox="0 0 24 24"><path d="M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></symbol>
+  <symbol id="icon-image" viewBox="0 0 24 24"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></symbol>
+  <symbol id="icon-file" viewBox="0 0 24 24"><path d="M14 2H6c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></symbol>
+  <symbol id="icon-fullscreen" viewBox="0 0 24 24"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></symbol>
+  <symbol id="icon-copy" viewBox="0 0 24 24"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></symbol>
+  <symbol id="icon-undo" viewBox="0 0 24 24"><path d="M12.5 8c-2.65 0-5.05.99-6.9 2.6L2 7v9h9l-3.62-3.62c1.39-1.16 3.16-1.88 5.12-1.88 3.54 0 6.55 2.31 7.6 5.5l2.37-.78C21.08 11.03 17.15 8 12.5 8z"/></symbol>
+  <symbol id="icon-collapse" viewBox="0 0 24 24"><path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/></symbol>
+</svg>
+
+<script>
+  const frame = document.getElementById('frame');
+  const pane = document.getElementById('pane');
+  const state = { view: 'chat', variant: 'default', width: '960', theme: 'light' };
+  let replyTarget = null;
+  const msgStore = new Map();
+  let activeMsgId = null;
+  let toastTimer = null;
+
+  function fixtureImage(width, height, hue) {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext('2d');
+    const sky = context.createLinearGradient(0, 0, 0, height);
+    sky.addColorStop(0, 'hsl(' + hue + ', 45%, 73%)');
+    sky.addColorStop(1, 'hsl(' + hue + ', 50%, 27%)');
+    context.fillStyle = sky;
+    context.fillRect(0, 0, width, height);
+    context.fillStyle = 'rgba(12, 26, 38, 0.68)';
+    context.beginPath();
+    context.moveTo(0, height);
+    for (const [x, y] of [[0,.78],[.28,.46],[.48,.68],[.72,.29],[1,.65],[1,1]]) context.lineTo(x * width, y * height);
+    context.closePath();
+    context.fill();
+    return { imgUrl: canvas.toDataURL(), width, height };
+  }
+
+  function imageFrame(msg) {
+    const ratio = Math.max(.65, Math.min(2.2, msg.width / msg.height));
+    const frameWidth = Math.min(280, 216 * ratio);
+    return '<div class="image-frame" style="--preview-width:' + frameWidth + 'px;--preview-ratio:' + ratio
+      + '"><img data-source="' + msg.imgUrl + '" alt="示例图片"></div>';
+  }
+
+  function revealMockPreviews(container) {
+    container.querySelectorAll('img[data-source]').forEach(img => {
+      if (img.hasAttribute('src')) return;
+      img.addEventListener('load', () => img.classList.add('is-ready'), { once: true });
+      setTimeout(() => { if (img.isConnected) img.src = img.dataset.source; }, 600);
+    });
+  }
+
+  const mockMessages = [
+    { id: 'm1', sender: 'peer', name: 'Lin', text: '密钥握手完成了吗？', time: '09:38' },
+    { id: 'm2', sender: 'own', name: 'ME', text: '完成了，浏览器和 Node 用的是同一组向量。', time: '09:39', status: 'sent' },
+    { id: 'm3', sender: 'peer', name: 'Lin', text: '那就把重连补偿也一起测掉。', time: '09:40' },
+    { id: 'm4', sender: 'own', name: 'ME', text: '好的', time: '09:41', status: 'sending' },
+    { id: 'm5', sender: 'peer', name: 'Lin', type: 'image', ...fixtureImage(560, 105, 203), time: '09:42' },
+    { id: 'm6', sender: 'own', name: 'ME', type: 'mixed', ...fixtureImage(260, 360, 283), text: '看这张图，测试图文混排。', time: '09:45', status: 'sent' },
+    { id: 'm7', sender: 'peer', name: 'Lin', text: '收到，一切正常。', time: '09:46', quote: { id: 'm6', name: 'ME', text: '[图片] 看这张图' } },
+    { id: 'm8', sender: 'own', name: 'ME', text: '好的，那我准备提交代码了。', time: '09:48', status: 'sent', quote: { id: 'm3', name: 'Lin', text: '那就把重连补偿也一起测掉。' } },
+    // 模拟回复图文混排
+    { id: 'm9', sender: 'peer', name: 'Lin', type: 'mixed', ...fixtureImage(350, 250, 150), text: '我回复这张图片', time: '09:50', quote: { id: 'm5', name: 'Lin', text: '密钥握手' } }
+  ];
+
+  function messageRow(msg) {
+    const own = msg.sender === 'own';
+    
+    // 重构引用块：极简内嵌，去边框
+    let quoteHtml = '';
+    if (msg.quote) {
+      quoteHtml = `<div class="quoted-content" data-target="${msg.quote.id}" onclick="scrollToMessage('${msg.quote.id}')" title="点击定位原消息">
+        <span class="quoted-name">${msg.quote.name}:</span>
+        <span class="quoted-text">${msg.quote.text}</span>
+      </div>`;
+    }
+
+    let contentHtml = '';
+    if (msg.type === 'image') {
+      contentHtml = `<div class="bubble ${own ? 'own' : ''}" style="padding:6px;">
+        ${quoteHtml}
+        ${imageFrame(msg)}
+      </div>`;
+    } else if (msg.type === 'mixed') {
+      contentHtml = `<div class="bubble ${own ? 'own' : ''} mixed">
+        ${quoteHtml}
+        ${imageFrame(msg)}
+        ${msg.text ? `<div class="text-content">${msg.text}</div>` : ''}
+      </div>`;
+    } else {
+      contentHtml = `<div class="bubble ${own ? 'own' : ''}">
+        ${quoteHtml}
+        <span>${msg.text}</span>
+      </div>`;
+    }
+
+    // 悬浮操作区
+    const actionsHtml = `
+      <div class="msg-actions">
+        <button title="回复" onclick="startReply('${msg.id}', '${msg.name}', '${(msg.text || (msg.type==='image'?'[图片]':'')).replace(/'/g, "\\'")}')">
+          <svg><use href="#icon-reply"/></svg>
+        </button>
+        <div style="position:relative;">
+          <button title="更多" onclick="toggleMenu(event, '${msg.id}')">
+            <svg><use href="#icon-more"/></svg>
+          </button>
+          <div class="dropdown-menu" id="menu-${msg.id}">
+            <button onclick="recallMessage('${msg.id}')">撤回</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    return `<div class="bubble-wrap ${own ? 'own' : ''}" id="msg-${msg.id}">
+      <span class="bubble-avatar">${own ? 'ME' : 'OP'}</span>
+      <div class="bubble-stack">
+        ${contentHtml}
+        <div class="meta">
+          <span>${msg.time}</span>
+          ${msg.status === 'sending' ? '<span>发送中</span>' : ''}
+          ${msg.status === 'failed' ? '<span class="fail">失败</span>' : ''}
+          ${actionsHtml}
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function chatView() {
+    let list;
+    if (state.variant === 'long') {
+      list = Array(10).fill(mockMessages).flat().map((m, i) => ({...m, id: m.id + '-' + i}));
+    } else {
+      list = mockMessages;
+    }
+    list.forEach(m => msgStore.set(m.id, m));
+    const messagesHtml = '<div class="divider">今天</div>' + list.map(messageRow).join('');
+
+    return `<div class="list">
+      <div class="list-head"><strong>消息</strong></div>
+      <div class="list-body">
+        <div class="item" style="background:var(--panel);">
+          <span class="avatar">LI</span>
+          <div style="flex:1;min-width:0;">
+            <div style="display:flex;gap:6px;"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">lin-ux</span></div>
+            <div style="color:var(--muted);font-size:12px;">我：晚点把接口文档补上</div>
+          </div>
+        </div>
+      </div>
+    </div>
+      
+    <div class="chat">
+      <div class="chat-head"><strong>lin-ux</strong><span style="color:var(--muted);font-size:12px;">在线</span></div>
+      
+      <div class="resizer" id="chat-resizer"></div>
+      
+      <div class="messages" id="message-container">${messagesHtml}</div>
+      
+      <div class="composer">
+        <div class="composer-toolbar">
+          <button title="文件" type="button" onclick="pickAttach('file')"><svg><use href="#icon-file"/></svg></button>
+          <div class="toolbar-sep"></div>
+          <button title="图片" type="button" onclick="pickAttach('image')"><svg><use href="#icon-image"/></svg></button>
+        </div>
+        
+        <div class="reply-preview" id="reply-preview" style="display:none;">
+          <span style="font-weight:600;" id="reply-author"></span>
+          <span class="text" id="reply-text"></span>
+          <button class="close-btn" onclick="cancelReply()">✕</button>
+        </div>
+
+        <div class="bottom-panel" id="bottom-panel">
+          <div class="panel-view panel-attach" id="panel-attach">
+            <button class="panel-cell" type="button" onclick="pickAttach('image')"><svg><use href="#icon-image"/></svg><span>图片</span></button>
+            <button class="panel-cell" type="button" onclick="pickAttach('file')"><svg><use href="#icon-file"/></svg><span>文件</span></button>
+          </div>
+          <div class="panel-view panel-msg" id="panel-msg">
+            <div class="panel-quote"><span class="quoted-name" id="panel-quote-name"></span><span class="quoted-text" id="panel-quote-text"></span></div>
+            <div class="panel-actions">
+              <button class="panel-cell" type="button" onclick="panelAction('reply')"><svg><use href="#icon-reply"/></svg><span>回复</span></button>
+              <button class="panel-cell" type="button" onclick="panelAction('copy')"><svg><use href="#icon-copy"/></svg><span>复制</span></button>
+              <button class="panel-cell danger" type="button" id="panel-recall" onclick="panelAction('recall')"><svg><use href="#icon-undo"/></svg><span>撤回</span></button>
+            </div>
+          </div>
+        </div>
+
+        <div class="composer-row">
+          <button class="mobile-add-btn" id="btn-add" type="button" aria-label="更多" aria-expanded="false" onclick="toggleAttach(event)">+</button>
+          <textarea class="input" id="msg-input" placeholder="输入消息..." rows="1"></textarea>
+          <div class="composer-side">
+            <button class="expand-btn" id="btn-expand" type="button" title="全屏编辑" aria-label="全屏编辑" onclick="toggleEdit()"><svg><use href="#icon-fullscreen"/></svg></button>
+            <button class="send" id="btn-send" type="button">发送</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function startReply(id, author, text) {
+    replyTarget = { id, author, text };
+    document.getElementById('reply-preview').style.display = 'flex';
+    document.getElementById('reply-author').textContent = author + ':';
+    document.getElementById('reply-text').textContent = text;
+    document.getElementById('msg-input').focus();
+  }
+
+  function cancelReply() {
+    replyTarget = null;
+    document.getElementById('reply-preview').style.display = 'none';
+  }
+
+  function scrollToMessage(id) {
+    const el = document.getElementById('msg-' + id);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.classList.add('highlight');
+      setTimeout(() => el.classList.remove('highlight'), 1500);
+    }
+  }
+
+  function toggleMenu(e, id) {
+    e.stopPropagation();
+    document.querySelectorAll('.dropdown-menu').forEach(m => m.classList.remove('show'));
+    const menu = document.getElementById('menu-' + id);
+    if (menu) menu.classList.toggle('show');
+  }
+
+  function closeMenus() {
+    document.querySelectorAll('.dropdown-menu').forEach(m => m.classList.remove('show'));
+  }
+
+  function recallMessage(id) {
+    closeMenus();
+    const msg = msgStore.get(id);
+    const row = document.getElementById('msg-' + id);
+    if (!msg || msg.sender !== 'own' || !row) { closePanel(); toast('只能撤回自己的消息'); return; }
+    const container = row.parentElement;
+    row.remove();
+    container.insertAdjacentHTML('beforeend', '<div class="divider">你撤回了一条消息</div>');
+    container.querySelectorAll('.quoted-content[data-target="' + id + '"]').forEach(quote => {
+      quote.setAttribute('aria-disabled', 'true');
+      quote.removeAttribute('onclick');
+      const text = quote.querySelector('.quoted-text');
+      text.textContent = '原消息已撤回 · ' + text.textContent;
+    });
+    msg.recalled = true;
+    closePanel();
+    toast('已撤回（原型只改本地状态）');
+  }
+
+  function previewText(msg) {
+    if (!msg) return '';
+    if (msg.type === 'image') return '[图片]';
+    if (msg.type === 'mixed') return '[图片] ' + (msg.text || '');
+    return msg.text || '';
+  }
+
+  /* —— 移动端消息操作面板 —— */
+  function openMsgPanel(e, id) {
+    if (e) e.stopPropagation();
+    if (!frame.classList.contains('compact')) return;
+    const msg = msgStore.get(id);
+    if (!msg || msg.recalled) return;
+    activeMsgId = id;
+    document.getElementById('panel-quote-name').textContent = msg.name + '：';
+    document.getElementById('panel-quote-text').textContent = previewText(msg);
+    document.getElementById('panel-recall').classList.toggle('hide', msg.sender !== 'own');
+    openPanel('msg');
+  }
+
+  function openPanel(view) {
+    const panel = document.getElementById('bottom-panel');
+    if (!panel) return;
+    panel.classList.add('open');
+    document.getElementById('panel-attach').classList.toggle('show', view === 'attach');
+    document.getElementById('panel-msg').classList.toggle('show', view === 'msg');
+    const btn = document.getElementById('btn-add');
+    if (btn) {
+      const attach = view === 'attach';
+      btn.classList.toggle('open', attach);
+      btn.setAttribute('aria-expanded', String(attach));
+    }
+    const container = document.getElementById('message-container');
+    if (container) container.scrollTop = container.scrollHeight;
+  }
+
+  function closePanel() {
+    const panel = document.getElementById('bottom-panel');
+    if (!panel || !panel.classList.contains('open')) return;
+    panel.classList.remove('open');
+    document.getElementById('panel-attach').classList.remove('show');
+    document.getElementById('panel-msg').classList.remove('show');
+    activeMsgId = null;
+    const btn = document.getElementById('btn-add');
+    if (btn) { btn.classList.remove('open'); btn.setAttribute('aria-expanded', 'false'); }
+  }
+
+  function panelAction(kind) {
+    const msg = msgStore.get(activeMsgId);
+    if (!msg) { closePanel(); return; }
+    if (kind === 'reply') {
+      closePanel();
+      startReply(msg.id, msg.name, previewText(msg));
+    } else if (kind === 'copy') {
+      copyMessage(msg);
+    } else if (kind === 'recall') {
+      recallMessage(msg.id);
+    }
+  }
+
+  function copyMessage(msg) {
+    const text = previewText(msg);
+    const done = () => { closePanel(); toast('已复制'); };
+    const fail = () => { closePanel(); toast('复制失败'); };
+    const fallback = () => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        ok ? done() : fail();
+      } catch (err) { fail(); }
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  /* —— “+”开关：开关同一块底部面板 —— */
+  function toggleAttach(e) {
+    if (e) e.stopPropagation();
+    const panel = document.getElementById('bottom-panel');
+    const attachOpen = panel.classList.contains('open') && document.getElementById('panel-attach').classList.contains('show');
+    if (attachOpen) closePanel(); else openPanel('attach');
+  }
+
+  function pickAttach(kind) {
+    closePanel();
+    if (kind === 'image') { sendMockImage(); return; }
+    toast('原型：文件选择器还没接');
+  }
+
+  /* —— 全屏编辑 —— */
+  function editorOpen() {
+    const editor = document.getElementById('editor');
+    return !!(editor && editor.classList.contains('show'));
+  }
+
+  function updateExpandBtn() {
+    const input = document.getElementById('msg-input');
+    const btn = document.getElementById('btn-expand');
+    if (!input || !btn) return;
+    btn.classList.toggle('show', input.scrollHeight > 44);   // 只有换行到两行以上才出现
+  }
+
+  function autoGrow() {
+    const input = document.getElementById('msg-input');
+    if (!input) return;
+    input.style.height = 'auto';
+    input.style.height = input.scrollHeight + 'px';
+    updateExpandBtn();
+  }
+
+  function enterEdit() {
+    const input = document.getElementById('msg-input');
+    const editor = document.getElementById('editor');
+    const body = document.getElementById('editor-input');
+    if (!input || !editor || !body) return;
+    body.value = input.value;
+    const reply = document.getElementById('editor-reply');
+    if (replyTarget) {
+      document.getElementById('editor-reply-name').textContent = replyTarget.author + '：';
+      document.getElementById('editor-reply-text').textContent = replyTarget.text;
+      reply.style.display = 'flex';
+    } else {
+      reply.style.display = 'none';
+    }
+    closePanel();
+    closeMenus();
+    editor.classList.add('show');
+    body.focus();
+    const end = body.value.length;
+    body.setSelectionRange(end, end);
+  }
+
+  function exitEdit() {
+    const body = document.getElementById('editor-input');
+    const input = document.getElementById('msg-input');
+    const editor = document.getElementById('editor');
+    if (!body || !input || !editor) return;
+    input.value = body.value;
+    editor.classList.remove('show');
+    input.focus();
+    autoGrow();
+    const container = document.getElementById('message-container');
+    if (container) container.scrollTop = container.scrollHeight;
+  }
+
+  function toggleEdit() {
+    if (editorOpen()) exitEdit(); else enterEdit();
+  }
+
+  function sendFromEditor() {
+    const body = document.getElementById('editor-input');
+    const input = document.getElementById('msg-input');
+    if (!body || !input) return;
+    if (!body.value.trim()) return;
+    input.value = body.value;
+    body.value = '';
+    document.getElementById('editor').classList.remove('show');
+    handleSend();
+  }
+
+  function nowTime() {
+    return new Date().toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit'});
+  }
+
+  function sendMockImage() {
+    const container = document.getElementById('message-container');
+    if (!container) return;
+    const msg = {
+      id: 'new-' + Date.now(), sender: 'own', name: 'ME', type: 'image',
+      ...fixtureImage(360, 240, 203),
+      time: nowTime(), status: 'sent'
+    };
+    msgStore.set(msg.id, msg);
+    container.insertAdjacentHTML('beforeend', messageRow(msg));
+    container.scrollTop = container.scrollHeight;
+    revealMockPreviews(container);
+    toast('原型：已插入示例图片');
+  }
+
+  function toast(text) {
+    const el = document.getElementById('toast');
+    if (!el) return;
+    el.textContent = text;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 1600);
+  }
+
+  /* —— 窄屏判定：用 frame 实际宽度，而不是窗口宽度 —— */
+  function syncCompact() {
+    const narrow = frame.clientWidth <= 720;
+    if (frame.classList.contains('compact') === narrow) return;
+    frame.classList.toggle('compact', narrow);
+    closePanel();
+    closeMenus();
+  }
+
+  function setupInteractions() {
+    const container = document.getElementById('message-container');
+    if (!container) return;
+    container.addEventListener('click', (e) => {
+      if (!frame.classList.contains('compact')) return;
+      if (e.target.closest('.quoted-content')) return;
+      const bubble = e.target.closest('.bubble');
+      if (!bubble) return;
+      const row = bubble.closest('.bubble-wrap');
+      if (!row || row.id.indexOf('msg-') !== 0) return;
+      openMsgPanel(e, row.id.slice(4));
+    });
+  }
+
+  document.addEventListener('click', (e) => {
+    closeMenus();
+    if (e.target.closest('#bottom-panel') || e.target.closest('#btn-add')) return;
+    closePanel();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    closePanel();
+    if (editorOpen()) exitEdit();
+  });
+
+  function setupInput() {
+    const input = document.getElementById('msg-input');
+    if (!input) return;
+
+    input.addEventListener('input', autoGrow);
+    updateExpandBtn();
+
+    input.addEventListener('keydown', function(e) {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        handleSend();
+      }
+    });
+
+    document.getElementById('btn-send').addEventListener('click', handleSend);
+  }
+
+  function handleSend() {
+    const input = document.getElementById('msg-input');
+    const text = input.value.trim();
+    if (!text) return;
+    
+    const container = document.getElementById('message-container');
+    const msgId = 'new-' + Date.now();
+    const newMsg = {
+      id: msgId, sender: 'own', name: 'ME', text: text,
+      time: new Date().toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit'}),
+      status: 'sent',
+      quote: replyTarget ? { id: replyTarget.id, name: replyTarget.author, text: replyTarget.text } : null
+    };
+    
+    msgStore.set(msgId, newMsg);
+    container.insertAdjacentHTML('beforeend', messageRow(newMsg));
+    container.scrollTop = container.scrollHeight;
+    
+    input.value = '';
+    input.style.height = 'auto';
+    autoGrow();
+    closePanel();
+    cancelReply();
+  }
+
+  function setupResizer() {
+    const resizer = document.getElementById('chat-resizer');
+    const container = document.getElementById('message-container');
+    if (!resizer) return;
+
+    let startY, startHeight;
+    
+    resizer.addEventListener('mousedown', (e) => {
+      startY = e.clientY;
+      startHeight = container.offsetHeight;
+      document.body.style.cursor = 'row-resize';
+      document.body.style.userSelect = 'none';
+      
+      const onMouseMove = (e) => {
+        const dy = e.clientY - startY;
+        const newHeight = startHeight - dy;
+        if (newHeight > 100) {
+          container.style.flex = `0 0 ${newHeight}px`;
+        }
+      };
+      
+      const onMouseUp = () => {
+        document.body.style.cursor = '';
+        document.body.style.userSelect = '';
+        document.removeEventListener('mousemove', onMouseMove);
+        document.removeEventListener('mouseup', onMouseUp);
+      };
+      
+      document.addEventListener('mousemove', onMouseMove);
+      document.addEventListener('mouseup', onMouseUp);
+    });
+  }
+
+  function render() {
+    const editorEl = document.getElementById('editor');
+    const editorBody = document.getElementById('editor-input');
+    const editorWasOpen = !!(editorEl && editorEl.classList.contains('show'));
+    const draft = editorWasOpen ? editorBody.value : null;
+
+    pane.innerHTML = chatView();
+    frame.style.setProperty('--frame', state.width + 'px');
+    document.documentElement.dataset.theme = state.theme;
+
+    if (draft !== null) {
+      document.getElementById('msg-input').value = draft;
+      editorEl.classList.remove('show');
+      editorBody.value = draft;
+    }
+
+    syncCompact();
+    setupInput();
+    setupResizer();
+    setupInteractions();
+    autoGrow();
+    
+    const container = document.getElementById('message-container');
+    if (container) {
+      container.scrollTop = container.scrollHeight;
+      revealMockPreviews(container);
+    }
+  }
+
+  document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => {
+    state.view = button.dataset.view; sync(button, '[data-view]'); render();
+  }));
+  document.querySelectorAll('[data-state]').forEach(button => button.addEventListener('click', () => {
+    state.variant = button.dataset.state; sync(button, '[data-state]'); render();
+  }));
+  document.querySelectorAll('[data-width]').forEach(button => button.addEventListener('click', () => {
+    state.width = button.dataset.width; sync(button, '[data-width]'); render();
+  }));
+  document.getElementById('theme').addEventListener('click', event => {
+    state.theme = state.theme === 'light' ? 'dark' : 'light';
+    event.currentTarget.setAttribute('aria-pressed', String(state.theme === 'dark'));
+    event.currentTarget.textContent = state.theme === 'dark' ? '浅色' : '深色';
+    render();
+  });
+  function sync(active, selector) {
+    document.querySelectorAll(selector).forEach(button => button.setAttribute('aria-pressed', String(button === active)));
+  }
+
+  render();
+  if (window.ResizeObserver) new ResizeObserver(syncCompact).observe(frame);
+</script>
+</body>
+</html>

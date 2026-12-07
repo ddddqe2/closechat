@@ -10,9 +10,10 @@ import {
 } from '@fluentui/react-components';
 import { matchRoute, useDocumentTitle, navigate } from '../router.tsx';
 import { api, describeError, type ProfileView } from '../api.ts';
+import { useAppToast } from '../feedback.tsx';
 import { friendsStore, setFriends, upsertConversation, useStore } from '../stores.ts';
 import { AppDialog, AppMenu } from '../surface-motion.tsx';
-import { AvatarView, ErrorState, FormError, LoadingState, PresenceBadge } from '../ui.tsx';
+import { AvatarView, ErrorState, LoadingState, PresenceBadge } from '../ui.tsx';
 
 const useStyles = makeStyles({
   page: { flexGrow: 1, minHeight: 0, overflowY: 'auto', padding: '24px 16px' },
@@ -63,14 +64,13 @@ function useProfile(username: string, card: boolean, authenticated: boolean) {
 
 function ProfileActions({ profile, refresh, onClose }: { profile: ProfileView; refresh: () => void; onClose?: () => void }) {
   const [relationship, setRelationship] = useState(profile.relationship);
-  const [problem, setProblem] = useState('');
   const [busy, setBusy] = useState(false);
+  const toast = useAppToast();
   useEffect(() => { setRelationship(profile.relationship); }, [profile.relationship]);
 
   async function act(action: 'request' | 'accept' | 'reject' | 'remove' | 'message') {
     if (busy) return;
     setBusy(true);
-    setProblem('');
     try {
       if (action === 'message') {
         const opened = await api.openConversation(profile.username);
@@ -84,7 +84,7 @@ function ProfileActions({ profile, refresh, onClose }: { profile: ProfileView; r
       const [friends, requests] = await Promise.all([api.friends(), api.requests()]);
       setFriends(friends.friends, requests.requests);
       refresh();
-    } catch (error) { setProblem(describeError(error)); }
+    } catch (error) { toast.error('好友操作失败', error); }
     finally { setBusy(false); }
   }
 
@@ -111,7 +111,6 @@ function ProfileActions({ profile, refresh, onClose }: { profile: ProfileView; r
         </MenuPopover>
       </AppMenu>
     </> : null}
-    <FormError message={problem} />
   </>;
 }
 

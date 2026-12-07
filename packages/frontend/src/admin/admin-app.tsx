@@ -14,12 +14,12 @@ import { PageTransition, RouteProgress } from '../motion.tsx';
 import { AdminError, adminApi } from './admin-api.ts';
 import { generateSecret, totpFailureMessage } from './totp.ts';
 import { ServerClock, TotpSetup } from './totp-setup.tsx';
-import { AuthLayout, FormError, ThemeToggle, CredentialInput } from '../ui.tsx';
+import { AuthLayout, ThemeToggle, CredentialInput } from '../ui.tsx';
 import { useActionToken } from './reauth.tsx';
 import { navigate, useDocumentTitle, usePath } from '../router.tsx';
 import { UsersPage, InvitationsPage, GrantsPage, AuditPage } from './console-pages.tsx';
 import { AdminShell, adminBasePath, tabFromPath, tabHref, type AdminNavItem, type AdminTab } from './admin-shell.tsx';
-import { useAdminToast } from './admin-toast.tsx';
+import { useAppToast } from '../feedback.tsx';
 import { mapBootstrapErrors } from './bootstrap-errors.ts';
 
 const useStyles = makeStyles({
@@ -121,7 +121,7 @@ function BootstrapPage({ state, onDone }: { state: BootstrapState | null; onDone
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [problem, setProblem] = useState('');
   const [busy, setBusy] = useState(false);
-  const toast = useAdminToast();
+  const toast = useAppToast();
   const passwordWarning = hasPasswordUsernameOverlap(form.password, form.username)
     ? '口令与用户名较相似，建议换一个口令。你也可以继续提交。' : null;
 
@@ -199,7 +199,6 @@ function BootstrapPage({ state, onDone }: { state: BootstrapState | null; onDone
           hint="输入验证器中此账号当前显示的 6 位数字">
           <Input value={form.code} maxLength={6} inputMode="numeric" onChange={change('code')} />
         </Field>
-        <FormError message={problem} />
         <Button type="submit" appearance="primary" disabled={busy} icon={busy ? <Spinner size="tiny" /> : null}>
           {busy ? '初始化中…' : '创建根管理员'}
         </Button>
@@ -219,7 +218,7 @@ function AdminLoginPage({ onSignedIn, initialProblem, serverTimeMs }: {
   const [enrollment, setEnrollment] = useState<{ ticket: string; serverTime: number } | null>(null);
   const [secret, setSecret] = useState('');
   const [code, setCode] = useState('');
-  const toast = useAdminToast();
+  const toast = useAppToast();
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -279,7 +278,6 @@ function AdminLoginPage({ onSignedIn, initialProblem, serverTimeMs }: {
           <Field label="验证器当前验证码" required hint="输入验证器中此账号当前显示的 6 位数字">
             <Input value={code} maxLength={6} inputMode="numeric" onChange={(_, data) => setCode(data.value)} />
           </Field>
-          <FormError message={problem} />
           <Button type="submit" appearance="primary" disabled={busy} icon={busy ? <Spinner size="tiny" /> : null}>
             {busy ? '绑定中…' : '绑定并进入'}
           </Button>
@@ -301,7 +299,6 @@ function AdminLoginPage({ onSignedIn, initialProblem, serverTimeMs }: {
           <Input value={form.totp} maxLength={6} inputMode="numeric" autoComplete="one-time-code" onChange={(_, data) => setForm(previous => ({ ...previous, totp: data.value }))} />
         </Field>
         <ServerClock serverTimeMs={serverTimeMs} />
-        <FormError message={problem} />
         <Button type="submit" appearance="primary" disabled={busy} icon={busy ? <Spinner size="tiny" /> : null}>
           {busy ? '登录中…' : '登录'}
         </Button>

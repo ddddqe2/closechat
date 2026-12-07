@@ -63,7 +63,6 @@ export type BootstrapOutcome =
   | { status: 'ok'; accountId: string }
   | { status: 'invalid' | 'expired' | 'already_initialized' | 'username_taken' };
 
-const ms = (value: unknown): number | null => (value === null || value === undefined ? null : new Date(value as string).getTime());
 const rolesOf = (value: unknown): AdminRole[] =>
   typeof value === 'string' && value.length > 0 ? (value.split(',') as AdminRole[]) : [];
 
@@ -90,14 +89,14 @@ export class AdminStore {
 
   async readRootState(): Promise<RootState> {
     const [rows] = await this.business.execute(
-      'SELECT BIN_TO_UUID(account_id) AS account_id, bootstrap_expires_at, bootstrap_consumed_at, initialized_at, root_version FROM admin_root_state WHERE root_slot = 1',
+      'SELECT BIN_TO_UUID(account_id) AS account_id, UNIX_TIMESTAMP(bootstrap_expires_at) * 1000 AS bootstrap_expires_at_ms, bootstrap_consumed_at, initialized_at, root_version FROM admin_root_state WHERE root_slot = 1',
     );
     const row = (rows as Array<Record<string, unknown>>)[0];
     if (!row) return { initialized: false, rootAccountId: null, bootstrapExpiresAt: null, bootstrapConsumed: false, rootVersion: 0 };
     return {
       initialized: row.initialized_at !== null,
       rootAccountId: (row.account_id as string | null) ?? null,
-      bootstrapExpiresAt: ms(row.bootstrap_expires_at),
+      bootstrapExpiresAt: row.bootstrap_expires_at_ms === null ? null : Number(row.bootstrap_expires_at_ms),
       bootstrapConsumed: row.bootstrap_consumed_at !== null,
       rootVersion: Number(row.root_version ?? 0),
     };
@@ -119,14 +118,14 @@ export class AdminStore {
     try {
       await connection.beginTransaction();
       const [rows] = await connection.execute(
-        'SELECT bootstrap_digest, bootstrap_expires_at, bootstrap_consumed_at, initialized_at FROM admin_root_state WHERE root_slot = 1 FOR UPDATE',
+        'SELECT bootstrap_digest, UNIX_TIMESTAMP(bootstrap_expires_at) * 1000 AS bootstrap_expires_at_ms, bootstrap_consumed_at, initialized_at FROM admin_root_state WHERE root_slot = 1 FOR UPDATE',
       );
       const row = (rows as Array<Record<string, unknown>>)[0];
       if (!row) { await connection.rollback(); return { status: 'invalid' }; }
       if (row.initialized_at !== null || row.bootstrap_consumed_at !== null) { await connection.rollback(); return { status: 'already_initialized' }; }
       const stored = row.bootstrap_digest as Buffer | null;
       if (!stored || !timingSafeEqual(Buffer.from(stored), input.tokenDigest)) { await connection.rollback(); return { status: 'invalid' }; }
-      const expiresAt = ms(row.bootstrap_expires_at);
+      const expiresAt = row.bootstrap_expires_at_ms === null ? null : Number(row.bootstrap_expires_at_ms);
       if (expiresAt === null || expiresAt <= input.now) { await connection.rollback(); return { status: 'expired' }; }
 
       const accountId = randomUUID();
@@ -214,13 +213,13 @@ export class AdminStore {
 
   async readSession(tokenDigest: Buffer, now: number, idleMs: number): Promise<AdminSessionRecord | null> {
     const [rows] = await this.business.execute(
-      'SELECT BIN_TO_UUID(session_id) AS session_id, BIN_TO_UUID(account_id) AS account_id, expires_at, last_seen_at FROM admin_sessions WHERE token_digest = ? AND revoked_at IS NULL LIMIT 1',
+      'SELECT BIN_TO_UUID(session_id) AS session_id, BIN_TO_UUID(account_id) AS account_id, UNIX_TIMESTAMP(expires_at) * 1000 AS expires_at_ms, UNIX_TIMESTAMP(last_seen_at) * 1000 AS last_seen_at_ms FROM admin_sessions WHERE token_digest = ? AND revoked_at IS NULL LIMIT 1',
       [tokenDigest],
     );
     const row = (rows as Array<Record<string, unknown>>)[0];
     if (!row) return null;
-    const expiresAt = ms(row.expires_at);
-    const lastSeenAt = ms(row.last_seen_at);
+    const expiresAt = row.expires_at_ms === null ? null : Number(row.expires_at_ms);
+    const lastSeenAt = row.last_seen_at_ms === null ? null : Number(row.last_seen_at_ms);
     if (expiresAt === null || lastSeenAt === null) return null;
     if (expiresAt <= now || lastSeenAt + idleMs <= now) return null;
     return { sessionId: String(row.session_id), accountId: String(row.account_id), expiresAt, lastSeenAt };

@@ -45,8 +45,9 @@ function registrationFixture(mode: 'valid' | 'expired' | 'credential-failure' | 
       if (sql.startsWith('SELECT')) {
         calls.push('lock');
         assert.match(sql, /FOR UPDATE$/);
+        assert.match(sql, /UNIX_TIMESTAMP\(expires_at\)/);
         assert.equal(Buffer.isBuffer(values[0]), true);
-        return [[{ max_uses: 1, used_count: 0, expires_at: mode === 'expired' ? new Date(0) : null, revoked_at: null }]];
+        return [[{ max_uses: 1, used_count: 0, expires_at_ms: mode === 'expired' ? 0 : null, revoked_at_ms: null }]];
       }
       if (sql.startsWith('INSERT INTO users')) {
         calls.push('user');

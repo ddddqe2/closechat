@@ -1,10 +1,14 @@
 # CloseChat UI 原型
 
 ```powershell
-Start-Process ./dev/ui/chat.html
+Start-Process ./dev/ui/chat/index.html
 ```
 
 从工作区根目录执行。这是一个独立静态页：不构建、不连接服务端、不读取真实账号，全部数据是页面内的合成夹具。
+
+## 聊天原型
+
+在 [聊天原型](chat/index.html) 查看消息、回复、图片和撤回。新增独立交互域使用自己的子目录与入口，索引保留到该区域的链接。
 
 ## 切换什么
 
@@ -21,18 +25,23 @@ Start-Process ./dev/ui/chat.html
 | 聊天顶栏与在线三态 | `ConversationState.presence` 与 `presence.update` |
 | 日期分隔、气泡时间、发送中/失败重试 | `message.new`、`message.ack`、8 秒确认超时、同 `client_msg_id` 重试 |
 | 气泡两侧头像（点开资料） | `AvatarView` + `ProfileDialog`，数据来自 `GET /api/v1/profiles/by-name/:username` |
-| 窄屏独立聊天页 | 路由 `/chat/:id`：隐藏会话列表与侧栏，单页全宽，返回回到 `/messages` |
+| 窄屏独立聊天页 | 路由 `/messages/:id`：窄屏展开同一聊天面板，返回到消息列表 |
 | 个人主页 | 路由 `/:username`（保留名走 `/profiles/:username`），字段由服务端可见性投影决定 |
 | 断线与重连按钮 | `socketStore` 状态机；重连后 `sync.request` 补偿 |
-| “加载更早”与“没有更多” | `GET /conversations/:id/messages?before_seq=` 分页 |
+| 历史窗口与引用定位 | `GET /api/v1/conversations/:id/messages` 支持 `before_seq`、`after_seq` 和 `around_seq`。原型只滚动到已摆放的示例消息。 |
+| 图片与图文 | 正式实现先按消息中的尺寸创建固定框，再由 `prepareAndUploadImage` 编码、加密并直传。原型延迟 600 毫秒加载合成图。 |
+| 撤回与复制 | 同一时间线中的居中系统消息；正式界面复用 Fluent 菜单和资料卡，复制只操作当前消息文本。 |
+| 请求失败 | 统一使用右上角 Fluent Toaster；非好友禁发和媒体未启用使用阻断对话框。见 [反馈规范](../../docs/ui/feedback.md)。 |
 | 好友行、待处理请求、接受/拒绝 | `GET /api/v1/friends`、`/friends/requests`、`/friends/accept|reject` |
 | 资料引导三步 | `/welcome` 路由与 `api.updateProfile` |
 
 ## 本轮同步的差异
 
 - 气泡结构改为 `头像 + （气泡 + 时间）` 两列：自己一侧头像在右，对方在左，时间始终在气泡下方，不再跑到气泡左侧。
-- 窄屏聊天不再与列表同屏，进入 `/chat/:id` 的工作由正式路由承担；原型只模拟单页布局。
+- 窄屏聊天不再与列表同屏，正式路由 `/messages/:id` 使用响应式覆盖层；原型只模拟单页布局。
 - 个人主页与资料弹窗共用同一份可见性投影，删除好友收进「更多」菜单，在线状态紧跟用户名。
+- 消息操作在粗指针和 767px 以下常显，不再依赖 hover；会话行改用可键盘操作的容器，避免嵌套按钮。
+- 图片上传改为浏览器编码和加密后直传；原型只表达加载前后同一几何，不复制真实加密逻辑。
 
 ## 纪律
 

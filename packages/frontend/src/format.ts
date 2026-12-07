@@ -10,16 +10,40 @@ export function startOfDay(value: number): number {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 }
 
+export function browserTimeZone(): string {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; }
+}
+
+/** 明确按 IANA 时区格式化，测试与跨时区显示共用同一条规则。 */
+export function formatClockInZone(value: number, timeZone: string): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone,
+    }).formatToParts(new Date(value));
+    const hour = parts.find(part => part.type === 'hour')?.value ?? '00';
+    const minute = parts.find(part => part.type === 'minute')?.value ?? '00';
+    return hour + ':' + minute;
+  } catch {
+    const date = new Date(value);
+    return pad(date.getHours()) + ':' + pad(date.getMinutes());
+  }
+}
+
 export function formatClock(value: number): string {
+  return formatClockInZone(value, browserTimeZone());
+}
+
+export function previousStartOfDay(value: number): number {
   const date = new Date(value);
-  return pad(date.getHours()) + ':' + pad(date.getMinutes());
+  date.setDate(date.getDate() - 1);
+  return startOfDay(date.getTime());
 }
 
 export function formatDayDivider(value: number, now = Date.now()): string {
   const day = startOfDay(value);
   const today = startOfDay(now);
   if (day === today) return '今天';
-  if (day === today - 86_400_000) return '昨天';
+  if (day === previousStartOfDay(now)) return '昨天';
   const date = new Date(day);
   const sameYear = date.getFullYear() === new Date(now).getFullYear();
   return (sameYear ? '' : date.getFullYear() + '年') + (date.getMonth() + 1) + '月' + date.getDate() + '日';
@@ -30,7 +54,7 @@ export function formatListTime(value: number, now = Date.now()): string {
   const day = startOfDay(value);
   const today = startOfDay(now);
   if (day === today) return formatClock(value);
-  if (day === today - 86_400_000) return '昨天';
+  if (day === previousStartOfDay(now)) return '昨天';
   const date = new Date(value);
   if (date.getFullYear() === new Date(now).getFullYear()) return pad(date.getMonth() + 1) + '-' + pad(date.getDate());
   return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate());

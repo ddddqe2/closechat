@@ -28,7 +28,7 @@ test('registration HTTP enforces payload and admission before database work', as
           // Named locks and the case-insensitive name probe are part of the contract now.
           if (sql.includes('LOCK')) return [[{ locked: 1 }]];
           if (sql.startsWith('SELECT 1 FROM users')) return [[]];
-          if (sql.startsWith('SELECT')) return [[{ max_uses: 1, used_count: 0, expires_at: null, revoked_at: null }]];
+          if (sql.startsWith('SELECT')) return [[{ max_uses: 1, used_count: 0, expires_at_ms: null, revoked_at_ms: null }]];
           return [{ affectedRows: 1 }];
         },
         async commit() { transaction.push('commit'); },

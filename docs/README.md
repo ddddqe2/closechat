@@ -1,13 +1,11 @@
 # CloseChat 工程设计
 
-| 章节 | 内容 |
+| 领域 | 文档 |
 | --- | --- |
-| [架构、部署与安全](01-架构部署与安全.md) | 包边界、穿透拓扑、密钥、权限与审计 |
-| [私聊契约与阶段验收](02-私聊契约与验收.md) | 页面状态、消息顺序、重连、多端和验收证据 |
-| [路线图与阶段闸门](04-项目路线图与阶段闸门.md) | 五阶段范围、退出证据与前向依赖 |
-| [PowerShell 与 CI](03-PowerShell与CI.md) | 本轮检查命令、后续开发/构建入口、发布闸门 |
-| [管理面板](06-管理面板.md) | 独立进程与产物、初始化与 MFA、权限矩阵、票据、审计与验收 |
-| [生产部署（Ubuntu）](07-生产部署（Ubuntu）.md) | 生产库建库授权、结构同步、密钥、服务、隧道与 Nginx |
-| [数据库结构与运维](05-数据库结构与运维.md) | 三库配置、只读检查、结构计划、非破坏同步与外部密钥生成 |
+| 架构 | [架构、部署与安全](architecture/01-架构部署与安全.md)、[身份入口流程](architecture/identity-flows.md)、[时间与时区](architecture/time.md)、[路线图与阶段闸门](architecture/04-项目路线图与阶段闸门.md) |
+| 聊天 | [私聊契约与阶段验收](chat/02-私聊契约与验收.md)、[消息时间线](chat/timeline.md) |
+| 界面 | [用户反馈与错误展示](ui/feedback.md) |
+| 媒体 | [媒体存储与配置](media/storage.md)、[媒体预览布局](media/preview-layout.md) |
+| 运维 | [PowerShell 与 CI](operations/03-PowerShell与CI.md)、[数据库结构](operations/05-数据库结构与运维.md)、[管理面板](operations/06-管理面板.md)、[Ubuntu 部署](operations/07-生产部署（Ubuntu）.md) |
 
-本文档区写实现目标，不代表运行行为已经验过。真实状态只看 [交接](../STATUS.md)。
+实际运行与人工验证记录见 [当前交接](../STATUS.md)。

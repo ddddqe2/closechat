@@ -11,11 +11,12 @@ import {
 } from '@fluentui/react-components';
 import { ProfileDialog } from './profile.tsx';
 import { api, describeError, type Friend } from '../api.ts';
+import { useAppToast } from '../feedback.tsx';
 import { friendsStore, upsertConversation, useStore } from '../stores.ts';
 import { navigate } from '../router.tsx';
 import { formatListTime } from '../format.ts';
 import {
-  AvatarView, ConfirmDialog, EmptyState, ErrorState, FormError, LoadingState, PageHeader, PresenceBadge,
+  AvatarView, ConfirmDialog, EmptyState, ErrorState, LoadingState, PageHeader, PresenceBadge,
 } from '../ui.tsx';
 
 const useStyles = makeStyles({
@@ -49,12 +50,10 @@ export function FriendsPage() {
   const [lookup, setLookup] = useState<Lookup | null>(null);
   const [lookupProblem, setLookupProblem] = useState('');
   const [lookupBusy, setLookupBusy] = useState(false);
-  const [actionProblem, setActionProblem] = useState('');
-  const [actionNotice, setActionNotice] = useState('');
   const [profile, setProfile] = useState<string | null>(null);
+  const toast = useAppToast();
   const [removing, setRemoving] = useState<Friend | null>(null);
   const [removeBusy, setRemoveBusy] = useState(false);
-  const [rowProblem, setRowProblem] = useState<Record<string, string>>({});
 
   const load = useCallback(async () => {
     friendsStore.set({ ...friendsStore.get(), phase: 'loading', error: '' });
@@ -71,8 +70,6 @@ export function FriendsPage() {
   const runLookup = async () => {
     const username = query.trim().toLowerCase();
     setLookup(null);
-    setActionProblem('');
-    setActionNotice('');
     if (!username) { setLookupProblem('请输入用户名'); return; }
     setLookupBusy(true);
     setLookupProblem('');
@@ -86,23 +83,19 @@ export function FriendsPage() {
 
   const sendRequest = async () => {
     if (!lookup) return;
-    setActionProblem('');
-    setActionNotice('');
     try {
       await api.friendAction('request', lookup.username);
-      setActionNotice('好友请求已发送');
+      toast.success('好友请求已发送');
       setLookup({ ...lookup, relationship: 'pending' });
-    } catch (error) { setActionProblem(describeError(error)); }
+    } catch (error) { toast.error('好友请求发送失败', error); }
   };
 
   const respond = async (username: string, action: 'accept' | 'reject') => {
-    setRowProblem(previous => ({ ...previous, [username]: '' }));
     try {
       await api.friendAction(action, username);
       await load();
-    } catch (error) {
-      setRowProblem(previous => ({ ...previous, [username]: describeError(error) }));
-    }
+      toast.success(action === 'accept' ? '已接受好友请求' : '已拒绝好友请求');
+    } catch (error) { toast.error(action === 'accept' ? '接受请求失败' : '拒绝请求失败', error); }
   };
 
   const remove = async (friend: Friend) => {
@@ -112,18 +105,17 @@ export function FriendsPage() {
       setRemoving(null);
       await load();
     } catch (error) {
-      setRowProblem(previous => ({ ...previous, [friend.username]: describeError(error) }));
+      toast.error('删除好友失败', error);
       setRemoving(null);
     } finally { setRemoveBusy(false); }
   };
 
   const startChat = async (username: string) => {
-    setRowProblem(previous => ({ ...previous, [username]: '' }));
     try {
       const opened = await api.openConversation(username);
       if (opened.conversation) upsertConversation(opened.conversation);
       navigate('/messages/' + opened.conversation_id + '?from=friends');
-    } catch (error) { setRowProblem(previous => ({ ...previous, [username]: describeError(error) })); }
+    } catch (error) { toast.error('无法打开会话', error); }
   };
 
   return (
@@ -134,7 +126,7 @@ export function FriendsPage() {
         actions={<>
           {state.requests.length > 0 ? <Badge appearance="filled" color="danger">{state.requests.length} 个待处理</Badge> : null}
           <Button appearance="primary" size="small" onClick={() => {
-            setAddOpen(true); setQuery(''); setLookup(null); setLookupProblem(''); setActionNotice(''); setActionProblem('');
+            setAddOpen(true); setQuery(''); setLookup(null); setLookupProblem('');
           }}>添加好友</Button>
         </>}
       />
@@ -153,7 +145,6 @@ export function FriendsPage() {
                   <Text size={200} style={{ color: tokens.colorNeutralForeground3 }}>
                     {formatListTime(request.requested_at)} 请求添加你为好友
                   </Text>
-                  {rowProblem[request.username] ? <Text size={200} role="alert" style={{ color: tokens.colorPaletteRedForeground1 }}>{rowProblem[request.username]}</Text> : null}
                 </div>
                 <div className={styles.actions}>
                   <Button size="small" appearance="primary" onClick={() => void respond(request.username, 'accept')}>接受</Button>
@@ -177,7 +168,6 @@ export function FriendsPage() {
                   ? <Text size={200} className={styles.ellipsis} style={{ color: tokens.colorNeutralForeground3 }}>{friend.nickname}</Text> : null}
               </span>
               <PresenceBadge presence={friend.presence} />
-              {rowProblem[friend.username] ? <Text size={200} role="alert" style={{ color: tokens.colorPaletteRedForeground1 }}>{rowProblem[friend.username]}</Text> : null}
             </div>
             <div className={styles.actions}>
               <Button size="small" appearance="secondary" onClick={() => void startChat(friend.username)}>发消息</Button>
@@ -221,8 +211,6 @@ export function FriendsPage() {
                       ? <Button size="small" appearance="primary" onClick={() => void sendRequest()}>发送请求</Button> : null}
                   </div>
                 ) : null}
-                <FormError message={actionProblem} />
-                {actionNotice ? <Text size={200} style={{ color: tokens.colorPaletteGreenForeground1 }}>{actionNotice}</Text> : null}
               </div>
             </DialogContent>
             <DialogActions>

@@ -3,7 +3,7 @@
  * restores the session through the refresh cookie, then the socket connects and syncs
  * before any page shows live data.
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Spinner, Text, makeStyles, tokens } from '@fluentui/react-components';
 import { currentAccessToken } from './api.ts';
 import { sessionStore, useStore, conversationsStore, friendsStore, totalUnread } from './stores.ts';
@@ -14,10 +14,11 @@ import { PageTransition, RouteProgress } from './motion.tsx';
 import { matchRoute, navigate, usePath } from './router.tsx';
 import { LoginPage, RegisterPage } from './pages/auth.tsx';
 import { OnboardingPage, hasFinishedOnboarding } from './pages/onboarding.tsx';
-import { ChatOnlyPage, MessagesPage } from './pages/messages.tsx';
+import { MessagesPage } from './pages/messages.tsx';
 import { FriendsPage } from './pages/friends.tsx';
 import { SettingsPage } from './pages/settings.tsx';
 import { ProfilePage, profileUsername } from './pages/profile.tsx';
+import { BlockingErrorDialog, useAppToast } from './feedback.tsx';
 
 const useStyles = makeStyles({
   boot: {
@@ -49,8 +50,18 @@ export function App() {
   const friends = useStore(friendsStore);
   const [signOutOpen, setSignOutOpen] = useState(false);
   const [signOutBusy, setSignOutBusy] = useState(false);
+  const [sessionDialogOpen, setSessionDialogOpen] = useState(false);
+  const toast = useAppToast();
+  const shownProblem = useRef('');
 
   useEffect(() => { void bootSession(); }, []);
+
+  useEffect(() => {
+    if (!session.problem || shownProblem.current === session.problem) return;
+    shownProblem.current = session.problem;
+    if (/过期|失效/.test(session.problem)) setSessionDialogOpen(true);
+    else toast.error('连接失败', session.problem);
+  }, [session.problem, toast]);
 
   useEffect(() => {
     if (session.phase !== 'authenticated') return;
@@ -100,16 +111,7 @@ export function App() {
       const content = route === 'register'
         ? <RegisterPage />
         : <LoginPage prefill={queryValue(path, 'username')} registered={queryValue(path, 'registered') === '1'} />;
-      return (
-        <>
-          {content}
-          {session.problem ? (
-            <Text role="alert" size={200} style={{ position: 'fixed', bottom: '16px', left: 0, right: 0, textAlign: 'center', color: tokens.colorPaletteRedForeground1 }}>
-              {session.problem}
-            </Text>
-          ) : null}
-        </>
-      );
+      return content;
     }
 
     if (path.startsWith('/welcome')) {
@@ -118,9 +120,7 @@ export function App() {
 
     const section: Section = path.startsWith('/friends') ? 'friends' : path.startsWith('/settings') ? 'settings' : 'messages';
     const conversationMatch = matchRoute('/messages/:id', path);
-    const chatMatch = matchRoute('/chat/:id', path);
     const page = username ? <ProfilePage key={username} username={username} authenticated />
-      : chatMatch ? <ChatOnlyPage key={chatMatch.id} conversationId={chatMatch.id!} />
       : section === 'friends' ? <FriendsPage />
       : section === 'settings' ? <SettingsPage />
         : conversationMatch ? <MessagesPage conversationId={conversationMatch.id!} /> : <MessagesPage />;
@@ -146,5 +146,14 @@ export function App() {
     );
   }
 
-  return <><RouteProgress path={path.split('?')[0] ?? path} /><PageTransition path={outerPath}>{renderPage()}</PageTransition></>;
+  return (
+    <>
+      <RouteProgress path={path.split('?')[0] ?? path} />
+      <PageTransition path={outerPath}>{renderPage()}</PageTransition>
+      <BlockingErrorDialog open={sessionDialogOpen} title="登录已失效"
+        message={session.problem || '请重新登录后继续。'} actionLabel="重新登录"
+        onClose={() => setSessionDialogOpen(false)}
+        onAction={() => { setSessionDialogOpen(false); navigate('/login', { replace: true }); }} />
+    </>
+  );
 }

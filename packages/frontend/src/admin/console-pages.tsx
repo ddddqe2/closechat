@@ -19,6 +19,7 @@ import { useActionToken } from './reauth.tsx';
 import { formatDateTime } from '../format.ts';
 import { ChoiceMenu } from '../surface-motion.tsx';
 import { EmptyState, ErrorState, FormError, LoadingState } from '../ui.tsx';
+import { useAppToast } from '../feedback.tsx';
 
 const useStyles = makeStyles({
   page: {
@@ -59,9 +60,9 @@ export function UsersPage({ actor }: { actor: AdminActor }) {
   const [offset, setOffset] = useState(0);
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading');
   const [error, setError] = useState('');
-  const [rowProblem, setRowProblem] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState('');
   const token = useActionToken();
+  const toast = useAppToast();
 
   const load = useCallback(async (prefix: string, nextOffset: number) => {
     setPhase('loading');
@@ -80,7 +81,6 @@ export function UsersPage({ actor }: { actor: AdminActor }) {
   useEffect(() => { void load('', 0); }, [load]);
 
   const changeStatus = async (user: AdminUserRow, status: 'active' | 'suspended') => {
-    setRowProblem(previous => ({ ...previous, [user.account_id]: '' }));
     setBusyId(user.account_id);
     try {
       const actionToken = await token.ask('user.status.change', user.account_id);
@@ -88,7 +88,7 @@ export function UsersPage({ actor }: { actor: AdminActor }) {
       await adminApi.setUserStatus(user.account_id, status, actionToken);
       await load(query, offset);
     } catch (failure) {
-      setRowProblem(previous => ({ ...previous, [user.account_id]: errorText(failure) }));
+      toast.error('账号状态变更失败', errorText(failure));
     } finally { setBusyId(''); }
   };
 
@@ -125,8 +125,6 @@ export function UsersPage({ actor }: { actor: AdminActor }) {
                   {user.is_root ? <Badge size="small" appearance="outline" color="brand" style={{ marginLeft: '6px' }}>根</Badge> : null}
                   {user.nickname && user.nickname !== user.username
                     ? <div><Text size={100} className={styles.muted}>{user.nickname}</Text></div> : null}
-                  {rowProblem[user.account_id]
-                    ? <Text size={100} role="alert" style={{ color: tokens.colorPaletteRedForeground1 }}>{rowProblem[user.account_id]}</Text> : null}
                 </TableCell>
                 <TableCell className={styles.cell}>{userStatusLabels[user.status]}</TableCell>
                 <TableCell className={styles.cell}>
@@ -172,8 +170,8 @@ export function InvitationsPage({ actor }: { actor: AdminActor }) {
   const [created, setCreated] = useState<{ code: string; expires_at: number } | null>(null);
   const [problem, setProblem] = useState('');
   const [busy, setBusy] = useState(false);
-  const [rowProblem, setRowProblem] = useState<Record<string, string>>({});
   const token = useActionToken();
+  const toast = useAppToast();
   const canWrite = actor.is_root || actor.role === 'admin' || actor.role === 'superadmin';
 
   const load = useCallback(async (nextOffset: number) => {
@@ -206,20 +204,17 @@ export function InvitationsPage({ actor }: { actor: AdminActor }) {
       setCreated({ code: result.code, expires_at: result.expires_at });
       await load(0);
       setOffset(0);
-    } catch (failure) { setProblem(errorText(failure)); }
+    } catch (failure) { toast.error('邀请码创建失败', errorText(failure)); }
     finally { setBusy(false); }
   };
 
   const revoke = async (invitation: InvitationRow) => {
-    setRowProblem(previous => ({ ...previous, [invitation.invitation_id]: '' }));
     try {
       const actionToken = await token.ask('invitation.revoke', invitation.invitation_id);
       if (!actionToken) return;
       await adminApi.revokeInvitation(invitation.invitation_id, actionToken);
       await load(offset);
-    } catch (failure) {
-      setRowProblem(previous => ({ ...previous, [invitation.invitation_id]: errorText(failure) }));
-    }
+    } catch (failure) { toast.error('邀请码撤销失败', errorText(failure)); }
   };
 
   const status = (invitation: InvitationRow): { label: string; color: 'success' | 'danger' | 'warning' } => {
@@ -278,8 +273,6 @@ export function InvitationsPage({ actor }: { actor: AdminActor }) {
                 <TableRow key={invitation.invitation_id}>
                   <TableCell className={styles.cell}>
                     <Badge size="small" appearance="tint" color={view.color}>{view.label}</Badge>
-                    {rowProblem[invitation.invitation_id]
-                      ? <div><Text size={100} role="alert" style={{ color: tokens.colorPaletteRedForeground1 }}>{rowProblem[invitation.invitation_id]}</Text></div> : null}
                   </TableCell>
                   <TableCell className={styles.cell}>{invitation.used_count} / {invitation.max_uses}</TableCell>
                   <TableCell className={styles.cell}>{invitation.expires_at ? formatDateTime(invitation.expires_at) : '长期'}</TableCell>
@@ -317,10 +310,9 @@ export function GrantsPage({ actor }: { actor: AdminActor }) {
   const [form, setForm] = useState<{ username: string; role: AdminRole; days: string }>({ username: '', role: 'viewer', days: '0' });
   const [problem, setProblem] = useState('');
   const [busy, setBusy] = useState(false);
-  const [rowProblem, setRowProblem] = useState<Record<string, string>>({});
   const [transfer, setTransfer] = useState({ target: '', confirmation: '' });
-  const [transferProblem, setTransferProblem] = useState('');
   const token = useActionToken();
+  const toast = useAppToast();
   const canWrite = actor.is_root || actor.role === 'superadmin';
 
   const load = useCallback(async (nextOffset: number) => {
@@ -352,24 +344,21 @@ export function GrantsPage({ actor }: { actor: AdminActor }) {
       });
       setForm(previous => ({ ...previous, username: '' }));
       await load(offset);
-    } catch (failure) { setProblem(errorText(failure)); }
+      toast.success('角色已授予');
+    } catch (failure) { toast.error('授权失败', errorText(failure)); }
     finally { setBusy(false); }
   };
 
   const revoke = async (row: GrantRow) => {
-    setRowProblem(previous => ({ ...previous, [row.grant_id]: '' }));
     try {
       const actionToken = await token.ask('grant.revoke', row.grant_id);
       if (!actionToken) return;
       await adminApi.revokeGrant(row.grant_id, actionToken);
       await load(offset);
-    } catch (failure) {
-      setRowProblem(previous => ({ ...previous, [row.grant_id]: errorText(failure) }));
-    }
+    } catch (failure) { toast.error('撤销授权失败', errorText(failure)); }
   };
 
   const moveRoot = async () => {
-    setTransferProblem('');
     try {
       const actionToken = await token.ask('root.transfer', null);
       if (!actionToken) return;
@@ -378,7 +367,7 @@ export function GrantsPage({ actor }: { actor: AdminActor }) {
       });
       setTransfer({ target: '', confirmation: '' });
       window.location.reload();
-    } catch (failure) { setTransferProblem(errorText(failure)); }
+    } catch (failure) { toast.error('根身份转移失败', errorText(failure)); }
   };
 
   return (
@@ -426,8 +415,6 @@ export function GrantsPage({ actor }: { actor: AdminActor }) {
               <TableRow key={row.grant_id}>
                 <TableCell className={styles.cell}>
                   {row.username}
-                  {rowProblem[row.grant_id]
-                    ? <div><Text size={100} role="alert" style={{ color: tokens.colorPaletteRedForeground1 }}>{rowProblem[row.grant_id]}</Text></div> : null}
                 </TableCell>
                 <TableCell className={styles.cell}>{adminRolesForDisplay[row.role as AdminRole] ?? row.role}</TableCell>
                 <TableCell className={styles.cell}>{formatDateTime(row.granted_at)}</TableCell>
@@ -464,7 +451,6 @@ export function GrantsPage({ actor }: { actor: AdminActor }) {
             </Field>
             <Button appearance="secondary" onClick={() => void moveRoot()}>转移根身份</Button>
           </div>
-          <FormError message={transferProblem} />
         </section>
       ) : null}
       {token.dialog}
@@ -480,8 +466,8 @@ export function AuditPage({ actor }: { actor: AdminActor }) {
   const [action, setAction] = useState('');
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading');
   const [error, setError] = useState('');
-  const [exportProblem, setExportProblem] = useState('');
   const [exporting, setExporting] = useState(false);
+  const toast = useAppToast();
 
   const load = useCallback(async (nextOffset: number, nextAction: string) => {
     setPhase('loading');
@@ -499,7 +485,6 @@ export function AuditPage({ actor }: { actor: AdminActor }) {
   useEffect(() => { void load(0, ''); }, [load]);
 
   const exportAudit = async () => {
-    setExportProblem('');
     setExporting(true);
     try {
       const response = await fetch(adminApi.auditExportUrl(168), { credentials: 'same-origin' });
@@ -512,7 +497,7 @@ export function AuditPage({ actor }: { actor: AdminActor }) {
       link.click();
       URL.revokeObjectURL(url);
       await load(offset, action);
-    } catch (failure) { setExportProblem(errorText(failure)); }
+    } catch (failure) { toast.error('审计导出失败', errorText(failure)); }
     finally { setExporting(false); }
   };
 
@@ -522,7 +507,6 @@ export function AuditPage({ actor }: { actor: AdminActor }) {
         <Button appearance="secondary" disabled={exporting} onClick={() => void exportAudit()}
           icon={exporting ? <Spinner size="tiny" /> : null}>导出近 7 天（NDJSON）</Button>
       </div>
-      <FormError message={exportProblem} />
       <div className={styles.filterRow}>
         <Field label="操作类型" className={styles.field}>
           <ChoiceMenu value={action} selectedLabel={action ? auditActionLabel(action) : '全部操作'}

@@ -11,7 +11,7 @@ export type RegistrationResult =
   | { ok: true; accountId: string; username: string }
   | { ok: false; code: 'invalid_registration' | 'invalid_invitation' | 'username_unavailable' | 'registration_unavailable' };
 
-type InviteRow = { max_uses: number; used_count: number; expires_at: Date | null; revoked_at: Date | null };
+type InviteRow = { max_uses: number; used_count: number; expires_at_ms: number | null; revoked_at_ms: number | null };
 
 export async function createCredentialVerifier(pool: Pick<Pool, 'execute'>) {
   const dummyHash = await createDummyHash();
@@ -47,7 +47,7 @@ export async function registerAccount(pool: Pick<Pool, 'getConnection'>, input: 
     await connection.beginTransaction();
     hasTransaction = true;
     const [rows] = await connection.execute(
-      'SELECT max_uses, used_count, expires_at, revoked_at FROM invitations WHERE code_digest = ? FOR UPDATE',
+      'SELECT max_uses, used_count, UNIX_TIMESTAMP(expires_at) * 1000 AS expires_at_ms, UNIX_TIMESTAMP(revoked_at) * 1000 AS revoked_at_ms FROM invitations WHERE code_digest = ? FOR UPDATE',
       [invitationDigest],
     );
     const now = new Date();
@@ -55,8 +55,8 @@ export async function registerAccount(pool: Pick<Pool, 'getConnection'>, input: 
     const state = invitation && {
       digest: invitationDigest.toString('hex'),
       remainingUses: invitation.max_uses - invitation.used_count,
-      expiresAt: invitation.expires_at?.getTime() ?? null,
-      revokedAt: invitation.revoked_at?.getTime() ?? null,
+      expiresAt: invitation.expires_at_ms === null ? null : Number(invitation.expires_at_ms),
+      revokedAt: invitation.revoked_at_ms === null ? null : Number(invitation.revoked_at_ms),
     };
     if (inspectInvitation(state ?? null, now.getTime()) !== 'valid') {
       await connection.rollback();
@@ -78,16 +78,16 @@ export async function registerAccount(pool: Pick<Pool, 'getConnection'>, input: 
       // Visibility is written explicitly so a fresh account starts public; the column
       // defaults predate that decision and a MODIFY is not an allowed schema change.
       'INSERT INTO users (account_id, username, nickname, joined_at, profile_visibility, nickname_visibility, bio_visibility, joined_at_visibility, searchable, shares_presence)'
-      + " VALUES (UUID_TO_BIN(?), ?, ?, ?, 'public', 'public', 'public', 'public', TRUE, TRUE)",
-      [accountId, candidate.username, candidate.username, now],
+      + " VALUES (UUID_TO_BIN(?), ?, ?, FROM_UNIXTIME(? / 1000), 'public', 'public', 'public', 'public', TRUE, TRUE)",
+      [accountId, candidate.username, candidate.username, now.getTime()],
     );
     await connection.execute(
       'INSERT INTO account_credentials (account_id, password_hash) VALUES (UUID_TO_BIN(?), ?)',
       [accountId, passwordHash],
     );
     const [updated] = await connection.execute(
-      'UPDATE invitations SET used_count = used_count + 1 WHERE code_digest = ? AND revoked_at IS NULL AND used_count < max_uses AND (expires_at IS NULL OR expires_at > ?)',
-      [invitationDigest, now],
+      'UPDATE invitations SET used_count = used_count + 1 WHERE code_digest = ? AND revoked_at IS NULL AND used_count < max_uses AND (expires_at IS NULL OR expires_at > FROM_UNIXTIME(? / 1000))',
+      [invitationDigest, now.getTime()],
     );
     if ((updated as { affectedRows: number }).affectedRows !== 1) throw new Error('invitation_race');
     await connection.commit();

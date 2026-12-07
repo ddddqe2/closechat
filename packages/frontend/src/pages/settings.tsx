@@ -4,13 +4,14 @@
  */
 import { useState } from 'react';
 import { Button, Field, Input, Spinner, Text, makeStyles, tokens } from '@fluentui/react-components';
-import { ApiError, api, describeError } from '../api.ts';
+import { ApiError, api } from '../api.ts';
+import { useAppToast } from '../feedback.tsx';
 import { forgetFingerprint, rememberedFingerprint, saveProfile, signOut } from '../session.ts';
 import { sessionStore } from '../stores.ts';
 import { formatJoined } from '../format.ts';
 import { navigate } from '../router.tsx';
 import { AvatarField, BioField, NicknameField, PrivacyFields, draftFrom, type ProfileDraft } from '../profile-fields.tsx';
-import { ConfirmDialog, FormError, PageHeader } from '../ui.tsx';
+import { ConfirmDialog, PageHeader } from '../ui.tsx';
 
 const useStyles = makeStyles({
   body: { flexGrow: 1, overflowY: 'auto', padding: '16px', display: 'flex', flexDirection: 'column', gap: '24px', maxWidth: '720px', width: '100%' },
@@ -34,17 +35,14 @@ export function SettingsPage() {
   const [usernameDraft, setUsernameDraft] = useState(profile.username);
   const [renamesLeft, setRenamesLeft] = useState(profile.username_changes_remaining ?? 3);
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [problem, setProblem] = useState('');
-  const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+  const toast = useAppToast();
   const [signOutOpen, setSignOutOpen] = useState(false);
   const [signOutBusy, setSignOutBusy] = useState(false);
   const [fingerprint, setFingerprint] = useState<string | null>(() => rememberedFingerprint());
 
   const save = async () => {
     setBusy(true);
-    setProblem('');
-    setNotice('');
     setErrors({});
     try {
       const renaming = usernameDraft.trim() !== profile.username;
@@ -56,7 +54,7 @@ export function SettingsPage() {
       setDraft(draftFrom(updated));
       setUsernameDraft(updated.username);
       if (typeof updated.username_changes_remaining === 'number') setRenamesLeft(updated.username_changes_remaining);
-      setNotice(renaming ? '用户名与资料已更新' : '资料已保存');
+      toast.success(renaming ? '用户名与资料已更新' : '资料已保存');
     } catch (error) {
       if (error instanceof ApiError && Object.keys(error.fields).length) {
         const mapped: Record<string, string> = {};
@@ -66,7 +64,7 @@ export function SettingsPage() {
               : '可见范围不合法';
         }
         setErrors(mapped);
-      } else setProblem(describeError(error));
+      } else toast.error('资料保存失败', error);
     } finally { setBusy(false); }
   };
 
@@ -108,15 +106,13 @@ export function SettingsPage() {
           </div>
         </section>
 
-        <FormError message={problem} />
-        {notice ? <Text size={200} style={{ color: tokens.colorPaletteGreenForeground1 }}>{notice}</Text> : null}
         <div className={styles.actions}>
           <Button appearance="primary" disabled={busy} onClick={() => void save()}
             icon={busy ? <Spinner size="tiny" /> : null}>{busy ? '保存中…' : '保存资料'}</Button>
           <Button appearance="secondary" onClick={() => {
             const current = sessionStore.get().profile!;
             setDraft(draftFrom(current)); setUsernameDraft(current.username);
-            setErrors({}); setProblem(''); setNotice('');
+            setErrors({});
           }}>撤销修改</Button>
         </div>
 

@@ -153,6 +153,7 @@ ssh -N -L 17883:127.0.0.1:17883 <ubuntu-user>@192.168.1.185
 server {
   listen 443 ssl;
   server_name <聊天域名>;
+  client_max_body_size 10m;
   location / {
     proxy_pass http://127.0.0.1:17880;
     proxy_http_version 1.1;

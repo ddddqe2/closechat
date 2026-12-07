@@ -5,8 +5,9 @@
 import { hasPasswordUsernameOverlap } from '@closechat/shared/admin';
 import { useEffect, useState, type FormEvent } from 'react';
 import { Button, Field, Input, Spinner, Text } from '@fluentui/react-components';
-import { AuthLayout, AuthSecondaryButton, FormError, CredentialInput } from '../ui.tsx';
-import { ApiError, api, describeError } from '../api.ts';
+import { AuthLayout, AuthSecondaryButton, CredentialInput } from '../ui.tsx';
+import { ApiError, api } from '../api.ts';
+import { useAppToast } from '../feedback.tsx';
 import { signIn } from '../session.ts';
 import { navigate, useDocumentTitle } from '../router.tsx';
 
@@ -32,8 +33,8 @@ export function LoginPage({ prefill, registered }: { prefill: string; registered
   const [username, setUsername] = useState(prefill);
   const [password, setPassword] = useState('');
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [problem, setProblem] = useState('');
   const [busy, setBusy] = useState(false);
+  const toast = useAppToast();
 
   useEffect(() => { setUsername(prefill); }, [prefill]);
 
@@ -47,15 +48,13 @@ export function LoginPage({ prefill, registered }: { prefill: string; registered
     }
     if (!password) next.password = '请输入密码';
     setErrors(next);
-    setProblem('');
     if (Object.keys(next).length) return;
     setBusy(true);
     try {
       await signIn(canonical, password);
-
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) setProblem('用户名或密码不正确');
-      else setProblem(describeError(error));
+      if (error instanceof ApiError && error.status === 401) toast.error('登录失败', new ApiError('invalid_credentials', 401, '用户名或密码不正确'));
+      else toast.error('登录失败', error);
       setBusy(false);
     }
   };
@@ -75,7 +74,6 @@ export function LoginPage({ prefill, registered }: { prefill: string; registered
         <Field label="密码" required validationState={errors.password ? 'error' : 'none'} validationMessage={errors.password ?? null}>
           <CredentialInput size="large" value={password} autoComplete="current-password" onChange={(_, data) => setPassword(data.value)} />
         </Field>
-        <FormError message={problem} />
         <Button type="submit" appearance="primary" size="large" style={{ width: '100%' }} disabled={busy}
           icon={busy ? <Spinner size="tiny" /> : null}>
           {busy ? '登录中…' : '登录'}
@@ -92,8 +90,8 @@ export function RegisterPage() {
   useDocumentTitle('注册');
   const [form, setForm] = useState({ username: '', password: '', confirmation: '', invitationCode: '' });
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [problem, setProblem] = useState('');
   const [busy, setBusy] = useState(false);
+  const toast = useAppToast();
 
   const change = (key: keyof typeof form) => (_: unknown, data: { value: string }) => {
     setForm(previous => ({ ...previous, [key]: data.value }));
@@ -115,7 +113,6 @@ export function RegisterPage() {
     else if (form.confirmation !== form.password) next.confirmation = fieldMessage('password_mismatch');
     if (form.invitationCode.trim().length < 12) next.invitationCode = fieldMessage('invitation_required');
     setErrors(next);
-    setProblem('');
     if (Object.keys(next).length) return;
     setBusy(true);
     try {
@@ -125,12 +122,11 @@ export function RegisterPage() {
       if (error instanceof ApiError) {
         const fields: Record<string, string> = {};
         for (const [key, code] of Object.entries(error.fields)) fields[key] = fieldMessage(code);
+        if (error.code === 'username_unavailable') fields.username = fieldMessage('username_unavailable');
+        if (error.code === 'invalid_invitation') fields.invitationCode = '邀请码无效、已过期或已用尽';
         setErrors(fields);
-        if (!Object.keys(fields).length) {
-          setProblem(error.code === 'username_unavailable' ? fieldMessage('username_unavailable')
-            : error.code === 'invalid_invitation' ? '邀请码无效、已过期或已用尽' : describeError(error));
-        }
-      } else setProblem(describeError(error));
+        if (!Object.keys(fields).length) toast.error('注册失败', error);
+      } else toast.error('注册失败', error);
       setBusy(false);
     }
   };
@@ -158,7 +154,6 @@ export function RegisterPage() {
         <Field label="邀请码" required validationState={errors.invitationCode ? 'error' : 'none'} validationMessage={errors.invitationCode ?? null}>
           <Input size="large" value={form.invitationCode} onChange={change('invitationCode')} />
         </Field>
-        <FormError message={problem} />
         <Button type="submit" appearance="primary" size="large" style={{ width: '100%' }} disabled={busy}
           icon={busy ? <Spinner size="tiny" /> : null}>
           {busy ? '注册中…' : '注册'}

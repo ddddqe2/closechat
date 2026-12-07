@@ -4,10 +4,11 @@
  */
 import { useState } from 'react';
 import { Button, Spinner, Text, makeStyles, tokens } from '@fluentui/react-components';
-import { ApiError, api, describeError } from '../api.ts';
+import { ApiError, api } from '../api.ts';
+import { useAppToast } from '../feedback.tsx';
 import { saveProfile } from '../session.ts';
 import { navigate, useDocumentTitle } from '../router.tsx';
-import { AuthLayout, FormError } from '../ui.tsx';
+import { AuthLayout } from '../ui.tsx';
 import { AvatarField, BioField, NicknameField, PrivacyFields, draftFrom, type ProfileDraft } from '../profile-fields.tsx';
 import { sessionStore } from '../stores.ts';
 
@@ -43,11 +44,10 @@ export function OnboardingPage() {
   const [step, setStep] = useState(0);
   const [draft, setDraft] = useState<ProfileDraft>(() => draftFrom(profile));
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [problem, setProblem] = useState('');
   const [busy, setBusy] = useState(false);
+  const toast = useAppToast();
 
   const finish = async (save: boolean) => {
-    setProblem('');
     setBusy(true);
     try {
       if (save) {
@@ -66,7 +66,7 @@ export function OnboardingPage() {
         }
         setErrors(mapped);
         setStep(keyStep(mapped));
-      } else setProblem(describeError(error));
+      } else toast.error('资料保存失败', error);
       setBusy(false);
     }
   };
@@ -107,7 +107,6 @@ export function OnboardingPage() {
         <PrivacyFields privacy={draft.privacy} onChange={privacy => setDraft(previous => ({ ...previous, privacy }))} />
       ) : null}
 
-      <FormError message={problem} />
       <div className={styles.row}>
         <Button appearance="secondary" disabled={step === 0 || busy} onClick={() => setStep(step - 1)}>上一步</Button>
         {step < totalSteps - 1

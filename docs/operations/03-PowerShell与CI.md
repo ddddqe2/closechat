@@ -2,7 +2,7 @@
 
 ## 环境
 
-Node 24、pnpm 10.x。工作区根目录：`D:\my213\closechat`。国内网络已在 [.npmrc](../.npmrc) 配镜像与有界重试。
+Node 24、pnpm 10.x。工作区根目录：`D:\my213\closechat`。国内网络已在 [.npmrc](../../.npmrc) 配镜像与有界重试。
 
 ```powershell
 Set-Location 'D:\my213\closechat'
@@ -177,5 +177,4 @@ pnpm run test:integration
 
 ## CI
 
-[.github/workflows/check.yml](../.github/workflows/check.yml) 启动三个 MySQL 与一个 Redis 服务，
-依次跑安装、两个包的类型检查、`pnpm run check`、集成测试。仓库尚无 GitHub 运行记录。
+[CI 工作流](../../.github/workflows/ci.yml) 运行工作区检查、无输出类型检查、聊天与管理双入口构建，以及隔离集成。集成任务下载同一次 workflow 的前端产物，启动三个 MySQL 实例、Redis 和两个 S3 夹具桶，并在 Chromium 验证远距引用、图片占位和实时撤回。
