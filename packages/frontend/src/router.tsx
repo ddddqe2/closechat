@@ -52,8 +52,8 @@ export function matchRoute(pattern: string, path: string): Record<string, string
   return params;
 }
 
-export function Link({ to, children, className, onNavigate }: {
-  to: string; children: ReactNode; className?: string; onNavigate?: () => void;
+export function Link({ to, children, className, onNavigate, label, current }: {
+  to: string; children: ReactNode; className?: string; onNavigate?: () => void; label?: string; current?: boolean;
 }) {
   const handle = (event: MouseEvent<HTMLAnchorElement>) => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -61,7 +61,7 @@ export function Link({ to, children, className, onNavigate }: {
     navigate(to);
     onNavigate?.();
   };
-  return <a href={to} className={className} onClick={handle}>{children}</a>;
+  return <a href={to} className={className} aria-label={label} title={label} aria-current={current ? 'page' : undefined} onClick={handle}>{children}</a>;
 }
 
 /** Keeps document.title in step with the active page. */

@@ -3,7 +3,7 @@
  * stores, different routes and different components. Connection state is shown only in
  * this list header; the chat header answers "is the peer reachable", not "is my socket up".
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Badge, Button, Text, makeStyles, mergeClasses, tokens } from '@fluentui/react-components';
 import { api, describeError, type Conversation } from '../api.ts';
 import { conversationsStore, sessionStore, useStore } from '../stores.ts';
@@ -12,33 +12,42 @@ import { useSocket } from '../socket-context.tsx';
 import { ProfileDialog } from './profile.tsx';
 import { navigate } from '../router.tsx';
 import { formatListTime } from '../format.ts';
-import { AvatarView, EmptyState, ErrorState, LoadingState, PageHeader } from '../ui.tsx';
+import { AvatarView, EmptyState, ErrorState, LoadingState, PageHeader, usePaneResize } from '../ui.tsx';
 import { ChatPane } from './chat-pane.tsx';
+import { listWidthBounds, useLayoutPreference } from '../ui-preferences/layout.ts';
+
+const chatMinPx = 260;
 
 const useStyles = makeStyles({
   root: {
-    display: 'grid', gridTemplateColumns: 'minmax(180px, 30%) minmax(0, 1fr)', height: '100%', minHeight: 0,
+    display: 'grid', gridTemplateColumns: 'clamp(' + listWidthBounds.min + 'px, var(--list-width), calc(100% - ' + chatMinPx + 'px)) minmax(0, 1fr)', height: '100%', minHeight: 0,
     '@media (max-width: 767px)': { gridTemplateColumns: 'minmax(0, 1fr)' },
   },
+  listSplit: { position: 'absolute', insetBlock: 0, insetInlineEnd: '-5px', width: '9px', zIndex: 2, cursor: 'ew-resize', touchAction: 'none',
+    ':focus-visible': { outline: '1px solid ' + tokens.colorBrandStroke1, outlineOffset: '-2px' },
+    '@media (max-width: 767px)': { display: 'none' } },
   listPane: {
-    display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0,
+    position: 'relative', display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, containerType: 'inline-size', containerName: 'conversation-list',
     borderRight: '1px solid ' + tokens.colorNeutralStroke2,
   },
   chatPane: { display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, backgroundColor: tokens.colorNeutralBackground1 },
   // 窄屏时同一个 /messages/:id 直接把聊天面板铺满视口：不新增路由，也不改外壳几何。
   chatPaneFullscreen: { '@media (max-width: 767px)': { position: 'fixed', inset: 0, zIndex: 12 } },
   hiddenNarrow: { '@media (max-width: 767px)': { display: 'none' } },
-  listBody: { flexGrow: 1, overflowY: 'auto', minHeight: 0 },
+  listHeader: { '@container conversation-list (max-width: 160px)': { '& > header': { paddingInline: '6px', gap: '2px', flexWrap: 'wrap' } } },
+  listBody: { flexGrow: 1, overflowY: 'auto', overflowX: 'hidden', minHeight: 0 },
   row: {
     display: 'flex', alignItems: 'center', gap: '10px', width: '100%', textAlign: 'left',
     padding: '10px 14px', border: 'none', borderBottom: '1px solid ' + tokens.colorNeutralStroke3,
     background: 'transparent', color: 'inherit', cursor: 'pointer', minWidth: 0,
     ':hover': { backgroundColor: tokens.colorNeutralBackground2Hover },
+    '@container conversation-list (max-width: 160px)': { flexDirection: 'column', padding: '8px 3px', gap: '3px', boxSizing: 'border-box' },
   },
   rowActive: { backgroundColor: tokens.colorNeutralBackground1Selected },
   rowAvatar: { border: 'none', background: 'none', padding: 0, display: 'flex', flexShrink: 0, cursor: 'pointer', borderRadius: tokens.borderRadiusCircular },
   rowMain: { display: 'flex', flexDirection: 'column', flexGrow: 1, minWidth: 0, gap: '2px' },
   rowTitle: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 },
+  compactHidden: { '@container conversation-list (max-width: 160px)': { display: 'none' } },
   ellipsis: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
   rowMeta: { display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px', flexShrink: 0 },
 });
@@ -62,16 +71,28 @@ function summaryOf(conversation: Conversation, accountId: string): string {
 
 export function MessagesPage({ conversationId }: { conversationId?: string }) {
   const styles = useStyles();
+  const root = useRef<HTMLDivElement>(null);
+  const listPane = useRef<HTMLElement>(null);
+  const [width, saveWidth] = useLayoutPreference('listWidth');
+  const split = usePaneResize(width, saveWidth, () => ({ value: listPane.current?.getBoundingClientRect().width ?? width, unitsPerPixel: 1 }), next => {
+    const maximum = Math.min(listWidthBounds.max, (root.current?.clientWidth ?? width + chatMinPx) - chatMinPx);
+    return Math.max(listWidthBounds.min, Math.min(maximum, next));
+  }, 'x', 12);
   const state = useStore(conversationsStore);
   const accountId = sessionStore.get().identity?.account_id ?? '';
 
   const load = useCallback(async () => {
-    conversationsStore.set({ ...conversationsStore.get(), phase: 'loading', error: '' });
+    const current = conversationsStore.get();
+    if (current.phase === 'loading') return;
+    conversationsStore.set({ ...current, phase: 'loading', error: '' });
     try {
       const result = await api.conversations();
-      conversationsStore.set({ phase: 'ready', conversations: result.conversations, error: '' });
+      if (conversationsStore.get().phase === 'loading') {
+        conversationsStore.set({ phase: 'ready', conversations: result.conversations, error: '' });
+      }
     } catch (error) {
-      conversationsStore.set({ phase: 'error', conversations: conversationsStore.get().conversations, error: describeError(error) });
+      const latest = conversationsStore.get();
+      if (latest.phase === 'loading') conversationsStore.set({ ...latest, phase: 'error', error: describeError(error) });
     }
   }, []);
 
@@ -81,10 +102,10 @@ export function MessagesPage({ conversationId }: { conversationId?: string }) {
   const [listProfile, setListProfile] = useState<string | null>(null);
 
   return (
-    <div className={styles.root}>
+    <div ref={root} className={styles.root} style={{ '--list-width': split.value + 'px' } as CSSProperties}>
       {listProfile ? <ProfileDialog key={listProfile} username={listProfile} onClose={() => setListProfile(null)} /> : null}
-      <section className={mergeClasses(styles.listPane, conversationId ? styles.hiddenNarrow : '')}>
-        <PageHeader title="消息" actions={<ConnectionStatus />} />
+      <section ref={listPane} aria-label="会话列表" className={mergeClasses(styles.listPane, conversationId ? styles.hiddenNarrow : '')}>
+        <div className={styles.listHeader}><PageHeader title="消息" actions={<ConnectionStatus />} /></div>
         <div className={styles.listBody}>
           {state.phase === 'loading' || state.phase === 'idle' ? <LoadingState label="正在加载会话" /> : null}
           {state.phase === 'error' ? <ErrorState message={state.error || '会话列表加载失败'} onRetry={() => void load()} /> : null}
@@ -93,7 +114,7 @@ export function MessagesPage({ conversationId }: { conversationId?: string }) {
           {state.conversations.map(conversation => (
             <div key={conversation.conversation_id} role="button" tabIndex={0}
               className={mergeClasses(styles.row, conversation.conversation_id === conversationId ? styles.rowActive : '')}
-              aria-current={conversation.conversation_id === conversationId ? 'true' : undefined}
+              aria-label={conversation.peer_username} aria-current={conversation.conversation_id === conversationId ? 'true' : undefined}
               onClick={() => navigate('/messages/' + conversation.conversation_id)}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); navigate('/messages/' + conversation.conversation_id); }
@@ -105,19 +126,21 @@ export function MessagesPage({ conversationId }: { conversationId?: string }) {
               <span className={styles.rowMain}>
                 <span className={styles.rowTitle}>
                   <Text weight="semibold" className={styles.ellipsis}>{conversation.peer_username}</Text>
-                  {conversation.is_friend ? null : <Badge size="small" appearance="outline" color="warning">非好友</Badge>}
+                  {conversation.is_friend ? null : <Badge size="small" className={styles.compactHidden} appearance="outline" color="warning">非好友</Badge>}
                 </span>
-                <Text size={200} className={styles.ellipsis} style={{ color: tokens.colorNeutralForeground3 }}>
+                <Text size={200} className={mergeClasses(styles.ellipsis, styles.compactHidden)} style={{ color: tokens.colorNeutralForeground3 }}>
                   {summaryOf(conversation, accountId)}
                 </Text>
               </span>
               <span className={styles.rowMeta}>
-                <Text size={100} style={{ color: tokens.colorNeutralForeground3 }}>{formatListTime(conversation.last_message_at)}</Text>
+                <Text size={100} className={styles.compactHidden} style={{ color: tokens.colorNeutralForeground3 }}>{formatListTime(conversation.last_message_at)}</Text>
                 {conversation.unread > 0 ? <Badge size="small" appearance="filled">{conversation.unread > 99 ? '99+' : conversation.unread}</Badge> : null}
               </span>
             </div>
           ))}
         </div>
+        <div className={styles.listSplit} role="separator" aria-label="调整会话列表宽度" aria-orientation="vertical" tabIndex={0}
+          aria-valuemin={listWidthBounds.min} aria-valuemax={listWidthBounds.max} aria-valuenow={Math.round(split.value)} {...split.handle} />
       </section>
       <section className={mergeClasses(styles.chatPane, conversationId ? '' : styles.hiddenNarrow, conversationId ? styles.chatPaneFullscreen : '')}>
         {active
