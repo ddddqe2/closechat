@@ -149,10 +149,13 @@ jobs:
           AWS_SECRET_ACCESS_KEY: closechat-fixture-only
           AWS_DEFAULT_REGION: us-east-1
         run: |
-          docker run --detach --rm --name closechat-ci-s3 --publish 127.0.0.1:9000:9000 \
+          docker run --detach --name closechat-ci-s3 --publish 127.0.0.1:9000:9000 \
             --env MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" --env MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
             cgr.dev/chainguard/minio:latest server /data
-          curl --fail --silent --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:9000/minio/health/ready
+          if ! curl --fail --silent --show-error --retry 30 --retry-all-errors --retry-delay 1 --retry-max-time 60 --connect-timeout 2 --max-time 5 http://127.0.0.1:9000/minio/health/ready; then
+            docker logs closechat-ci-s3
+            exit 1
+          fi
           aws --endpoint-url "$CLOSECHAT_TEST_S3_ENDPOINT" s3api create-bucket --bucket closechat-ci-primary
           aws --endpoint-url "$CLOSECHAT_TEST_S3_ENDPOINT" s3api create-bucket --bucket closechat-ci-rotation
           for bucket in closechat-ci-primary closechat-ci-rotation; do
@@ -164,5 +167,5 @@ jobs:
         if: always()
         run: |
           if docker container inspect closechat-ci-s3 >/dev/null 2>&1; then
-            docker stop closechat-ci-s3
+            docker rm --force closechat-ci-s3
           fi
