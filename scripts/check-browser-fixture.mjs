@@ -1,0 +1,206 @@
+#!/usr/bin/env node
+/*
+ * Contract check for the browser fixture without MySQL, Redis or MinIO.
+ * It mirrors the DOM shapes and the assertions the fixture relies on, so selector and
+ * evaluation mistakes fail here instead of in CI. Run: node _bin/check-browser-fixture.mjs
+ */
+import { chromium } from '../packages/api-server/node_modules/playwright/index.mjs';
+
+const page_html = `<!doctype html><meta charset="utf-8">
+<style>
+  body { margin: 0; font: 14px system-ui; }
+  #nav { display: flex; gap: 4px; }
+  #nav a { font-size: 14px; }
+  #nav svg { width: 1.2em; height: 1.2em; }
+  #list { position: relative; height: 300px; width: 260px; overflow: auto; }
+  #split { position: absolute; top: 0; right: -5px; width: 9px; height: 20px; cursor: ew-resize; }
+  .row { height: 40px; }
+  .tall { height: 600px; }
+  #toasts { position: fixed; top: 0; right: 0; }
+  #live { position: absolute; }
+  [data-media-preview] { width: 320px; aspect-ratio: 8; overflow: hidden; }
+  [data-media-preview] img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 50%; }
+  dialog { padding: 0; border: 0; }
+</style>
+<nav id="nav" aria-label="主导航">
+  <a href="#"><svg viewBox="0 0 20 20"></svg><span>消息</span></a>
+  <a href="#"><svg viewBox="0 0 20 20"></svg><span>好友</span></a>
+  <a href="#"><svg viewBox="0 0 20 20"></svg><span>设置</span></a>
+</nav>
+<form>
+  <label id="user-label" for="user">用户名<span aria-hidden="true">*</span></label>
+  <input id="user">
+  <label id="pass-label" for="pass">密码<span aria-hidden="true">*</span></label>
+  <input id="pass" type="password">
+  <button type="submit">登录</button>
+</form>
+<div id="toasts"><div id="live" aria-live="assertive">登录失败用户名或密码不正确</div><div class="toast-title">登录失败</div></div>
+<div id="list" aria-label="消息历史"></div>
+<div id="composer"><div id="split" role="separator" tabindex="0" aria-label="调整会话列表宽度"></div></div>
+<div id="bubble" aria-haspopup="menu"><span>图前</span><div data-media-preview><img alt="a"></div><span>图间</span><div data-media-preview><img alt="b"></div><span>图后</span></div>
+<dialog id="viewer" aria-label="聊天图片"><button aria-label="放大">+</button><img alt="聊天图片大图" width="200" height="25" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="></dialog>
+<script>
+  const list = document.getElementById('list');
+  const heights = Array.from({ length: 200 }, (_, index) => index === 90 ? 600 : 40);
+  let mounted = new Set();
+  const lead = document.createElement('div');
+  const tail = document.createElement('div');
+  list.append(lead, tail);
+  function offsets() { const out = []; let total = 0; for (const height of heights) { out.push(total); total += height; } return out; }
+  const layout = offsets();
+  function render() {
+    const start = Math.max(0, layout.findLastIndex(value => value <= list.scrollTop));
+    const end = Math.min(heights.length, start + 12);
+    for (const index of mounted) if (index < start || index >= end) { document.getElementById('row-' + index)?.remove(); mounted.delete(index); }
+    for (let index = start; index < end; index++) {
+      if (mounted.has(index)) continue;
+      const row = document.createElement('div');
+      row.className = heights[index] === 600 ? 'row tall' : 'row';
+      row.id = 'row-' + index;
+      row.dataset.seq = String(index + 1);
+      row.textContent = String(index + 1);
+      list.insertBefore(row, tail);
+      mounted.add(index);
+    }
+    lead.style.height = layout[start] + 'px';
+    tail.style.height = Math.max(0, layout.at(-1) + heights.at(-1) - layout[end - 1] - heights[end - 1]) + 'px';
+  }
+  list.addEventListener('scroll', () => requestAnimationFrame(render));
+  render();
+
+  // Width preference shared by keyboard stepping, mirroring the app's grid clamp.
+  const split = document.getElementById('split');
+  const composer = document.getElementById('composer');
+  let width = 94;
+  const clamp = value => Math.max(60, Math.min(200, value));
+  function paint() { composer.style.width = width + 'px'; }
+  paint();
+  split.addEventListener('keydown', event => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    width = clamp(width + (event.key === 'ArrowRight' ? 12 : -12));
+    paint();
+  });
+  document.getElementById('viewer').addEventListener('click', event => {
+    if (!event.target.closest('[aria-label="放大"]')) return;
+    // The real viewer sets both dimensions so the frame keeps the image's ratio.
+    const image = document.getElementById('viewer').querySelector('img');
+    image.style.width = '640px';
+    image.style.height = '80px';
+  });
+</script>`;
+
+const checks = [];
+const check = (name, run) => checks.push({ name, run });
+const assert = (condition, message) => { if (!condition) throw new Error(message); };
+
+check('required marker still matches getByLabel', async page => {
+  const input = await page.getByLabel(/^密码\s*\*?$/u).getAttribute('id');
+  assert(input === 'pass', 'unexpected label target ' + input);
+  let strict = false;
+  try { await page.getByLabel('密码', { exact: true }).count() && await page.getByLabel('密码', { exact: true }).first().getAttribute('id'); } catch { strict = true; }
+  assert(!strict, 'exact label matching unexpectedly worked; the fixture no longer needs the star-tolerant pattern');
+});
+
+check('toast title needs exact matching', async page => {
+  assert(await page.getByText('登录失败', { exact: true }).count() === 1, 'exact toast match is not unique');
+  let multiple = false;
+  try { await page.getByText('登录失败').waitFor({ timeout: 500 }); } catch { multiple = true; }
+  assert(multiple, 'non-exact toast matching no longer collides; simplify the fixture');
+});
+
+check('evaluateAll needs a function, not a string', async page => {
+  const links = page.getByRole('navigation', { name: '主导航' }).getByRole('link');
+  const viaString = await links.evaluateAll('links => links.length');
+  const viaFunction = await links.evaluateAll(links => links.length);
+  assert(viaString === undefined, 'string evaluation no longer returns undefined; revisit the trap note');
+  assert(viaFunction === 3, 'function evaluation returned ' + viaFunction);
+  const scale = await links.evaluateAll(links => links.map(link => {
+    const icon = link.querySelector('svg');
+    if (!icon) return [];
+    const { width, height } = icon.getBoundingClientRect();
+    const font = parseFloat(getComputedStyle(link).fontSize);
+    return [width / font, height / font];
+  }));
+  assert(scale.length === 3 && scale.every(size => size.length === 2 && size.every(value => Math.abs(value - 1.2) < 0.02)),
+    'icon ratios ' + JSON.stringify(scale));
+});
+
+check('keyboard stepping reaches the clamp', async page => {
+  const handle = page.getByRole('separator', { name: '调整会话列表宽度' });
+  const width = async () => (await page.locator('#composer').boundingBox()).width;
+  for (let step = 0; step < 5; step++) await handle.press('ArrowLeft');
+  for (let attempt = 0; attempt < 40 && Math.abs(await width() - 60) >= 1; attempt++) await new Promise(r => setTimeout(r, 25));
+  assert(Math.abs(await width() - 60) < 1, 'width after five steps: ' + await width());
+});
+
+check('viewport poll survives an async render', async page => {
+  const list = page.getByLabel('消息历史');
+  await list.evaluate(node => { node.scrollTop = (node.scrollHeight - node.clientHeight) * 0.65; });
+  let visible = false;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    visible = await list.evaluate(async node => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const view = node.getBoundingClientRect();
+      return Array.from(node.querySelectorAll('[data-seq]')).some(row => {
+        const rect = row.getBoundingClientRect();
+        return rect.bottom > view.top && rect.top < view.bottom;
+      });
+    });
+    if (visible) break;
+    await new Promise(r => setTimeout(r, 40));
+  }
+  assert(visible, 'no row intersected the viewport after settling');
+});
+
+check('media frame keeps an extreme ratio and crops', async page => {
+  const frame = page.locator('[data-media-preview]').first();
+  const box = await frame.boundingBox();
+  assert(Math.abs(box.width / box.height - 8) < 0.05, 'frame ratio ' + box.width / box.height);
+  const style = await frame.locator('img').evaluate(image => {
+    const css = getComputedStyle(image);
+    return [css.objectFit, css.objectPosition];
+  });
+  assert(style[0] === 'cover' && style[1] === '50% 50%', 'crop style ' + style.join(' '));
+});
+
+check('mixed content order and images stay adjacent', async page => {
+  const order = await page.locator('#bubble').evaluate(node => Array.from(node.childNodes)
+    .map(child => child instanceof HTMLElement && child.hasAttribute('data-media-preview') ? '图片' : child.textContent));
+  assert(JSON.stringify(order) === JSON.stringify(['图前', '图片', '图间', '图片', '图后']), 'order ' + JSON.stringify(order));
+});
+
+check('viewer zoom scales inside a dialog', async page => {
+  await page.evaluate(() => document.getElementById('viewer').showModal());
+  const full = page.getByRole('dialog', { name: '聊天图片' }).getByAltText('聊天图片大图');
+  const inspect = await full.evaluate(image => ({ html: image.outerHTML,
+    computed: getComputedStyle(image).width, rect: image.getBoundingClientRect().width,
+    open: (image.closest('dialog')?.open ?? false) }));
+  const before = (await full.boundingBox()).width;
+  await page.getByRole('button', { name: '放大' }).click();
+  const after = (await full.boundingBox()).width;
+  const style = await full.evaluate(image => image.getAttribute('style'));
+  assert(after > before, 'zoom did not grow: before=' + before + ' after=' + after + ' ' + JSON.stringify({ ...inspect, style, after }));
+});
+
+const browser = await chromium.launch({ channel: process.env.CLOSECHAT_BROWSER_CHANNEL ?? 'msedge' });
+const failures = [];
+for (const { name, run } of checks) {
+  const page = await browser.newPage({ viewport: { width: 960, height: 780 }, reducedMotion: 'reduce' });
+  try {
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+    await page.setContent(page_html);
+    try { await run(page); } catch (error) {
+      throw new Error((error instanceof Error ? error.message : String(error)) + (errors.length ? ' | page errors: ' + errors.join(' / ') : ''));
+    }
+    console.log('ok   ' + name);
+  } catch (error) {
+    failures.push(name + ': ' + (error instanceof Error ? error.message : String(error)));
+    console.log('FAIL ' + name + ': ' + (error instanceof Error ? error.message : String(error)));
+  } finally { await page.close(); }
+}
+await browser.close();
+if (failures.length) { console.error('\n' + failures.join('\n')); process.exitCode = 1; }
+else console.log('\n' + checks.length + ' fixture contracts hold');

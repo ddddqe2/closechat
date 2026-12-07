@@ -175,6 +175,16 @@ $env:CLOSECHAT_TEST_REDIS_URL='redis://127.0.0.1:6379/15'
 pnpm run test:integration
 ```
 
+## 无服务时的浏览器契约检查
+
+完整集成需要 MySQL、Redis、对象存储与 Chromium。只装了浏览器而没有这些服务时，先跑这一条：
+
+```powershell
+node scripts/check-browser-fixture.mjs
+```
+
+它用本机浏览器构造与聊天页同形的 DOM，验证夹具依赖的选择器、函数求值、分界线夹取、视口轮询、图片裁切与全屏缩放。它证明夹具与浏览器之间的契约，不证明数据库、存储与业务链路。
+
 ## CI
 
 [CI 工作流](../../.github/workflows/ci.yml) 运行工作区检查、无输出类型检查、聊天与管理双入口构建，以及隔离集成。集成任务下载同一次 workflow 的前端产物，启动三个 MySQL 实例、Redis 和两个 S3 夹具桶，并在 Chromium 验证远距引用、图片占位和实时撤回。

@@ -220,17 +220,28 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   assert.ok(await overlapping[2]!.json());
 
   const list = mobile.getByLabel('消息历史');
+  // 跳转、翻页和测量都是异步提交的；断言等到稳定，稳定后仍然为空才算缺陷。
   async function assertViewport(label: string): Promise<void> {
-    const visible = await list.evaluate(async list => {
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      const view = list.getBoundingClientRect();
-      return Array.from(list.querySelectorAll('[data-seq]')).some(row => {
-        const rect = row.getBoundingClientRect();
-        return rect.bottom > view.top && rect.top < view.bottom;
+    let last = { visible: false, rows: 0, scrollTop: 0, scrollHeight: 0 };
+    for (let attempt = 0; attempt < 80; attempt++) {
+      last = await list.evaluate(async list => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const view = list.getBoundingClientRect();
+        const rows = Array.from(list.querySelectorAll('[data-seq]'));
+        return {
+          visible: rows.some(row => {
+            const rect = row.getBoundingClientRect();
+            return rect.bottom > view.top && rect.top < view.bottom;
+          }),
+          rows: rows.length,
+          scrollTop: Math.round(list.scrollTop),
+          scrollHeight: Math.round(list.scrollHeight),
+        };
       });
-    });
-    assert.equal(visible, true, label);
-    assert.deepEqual(pageErrors, []);
+      if (last.visible) { assert.deepEqual(pageErrors, []); return; }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error(label + ': viewport stayed empty — ' + JSON.stringify(last));
   }
   const quote = mobile.getByRole('button', { name: /远端引用锚点/ });
   await quote.click();

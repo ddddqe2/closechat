@@ -9,6 +9,7 @@ import type { AvatarSize } from '@fluentui/react-components';
 import {
   Avatar, Badge, Button, Input, DialogActions, DialogBody, DialogContent, DialogSurface, DialogTitle,
   MenuItem, MenuItemRadio, MenuList, MenuPopover, MenuTrigger, Spinner, Text, Title2, Tooltip, makeStyles, mergeClasses, tokens,
+  useFieldControlProps_unstable,
 } from '@fluentui/react-components';
 import { EyeRegular, EyeOffRegular, WeatherMoonRegular, WeatherSunnyRegular, ChatRegular, PeopleRegular, SettingsRegular, SignOutRegular, ChevronLeftRegular, ChevronRightRegular } from '@fluentui/react-icons';
 import { useThemeMode, type ThemeMode } from './theme.tsx';
@@ -358,13 +359,15 @@ export function FormError({ message }: { message: string }) {
 
 export function CredentialInput({ value, className, ...props }: Omit<ComponentProps<typeof Input>, 'type' | 'contentAfter'>) {
   const styles = useCredentialStyles();
+  // 字段的 id、必填与尺寸要落到真正的 input 上；外层 div 会截住 Field 传来的属性。
+  const fieldProps = useFieldControlProps_unstable(props, { supportsLabelFor: true, supportsRequired: true, supportsSize: true });
   const [isRevealed, setRevealed] = useState(false);
   const reveal = Boolean(value) && isRevealed;
   return (
     <div className={styles.row} onBlurCapture={event => {
       if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setRevealed(false);
     }}>
-      <Input {...props} {...(value === undefined ? {} : { value })} className={mergeClasses(styles.input, className)}
+      <Input {...fieldProps} {...(value === undefined ? {} : { value })} className={mergeClasses(styles.input, className)}
         type={reveal ? 'text' : 'password'}
         contentAfter={Boolean(value) ? (
           <Button type="button" appearance="transparent" size="small"
