@@ -6,12 +6,25 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { deliverOnPublicBase, LocalMediaStore, MediaStorage, S3MediaStore, type MediaStore } from '../../packages/api-server/src/media/storage.ts';
 
+import { api } from '../../packages/frontend/src/api.ts';
+
 const key = 'media/2026-12/42/019adbbe-5100-7000-8000-000000000042/original.enc';
 const previewKey = key.replace('original', 'preview');
 const bytes = Buffer.from('encrypted bytes');
 const digest = createHash('sha256').update(bytes).digest('hex');
 const s3 = { endpoint: 'https://cn-nb2.rains3.com', region: 'cn-nb2', forcePathStyle: true,
   accessKeyId: 'fixture', secretAccessKey: 'fixture-only' };
+
+test('image initialization sends both ciphertext sizes under variants', async t => {
+  const sizes = { original: { size: 1200 }, preview: { size: 350 } };
+  const request = t.mock.method(globalThis, 'fetch', async () => Response.json({ data: {} }, { status: 201 }));
+  await api.initImage('fixture-conversation', { width: 120, height: 90, ...sizes });
+  assert.equal(request.mock.callCount(), 1);
+  const [url, init] = request.mock.calls[0]!.arguments as unknown as [string, RequestInit];
+  assert.match(url, /\/media\/uploads\/fixture-conversation\/init$/u);
+  assert.equal(init.method, 'POST');
+  assert.deepEqual(JSON.parse(String(init.body)), { width: 120, height: 90, variants: sizes });
+});
 
 test('signed delivery swaps only the public host and bucket prefix', () => {
   const signed = 'https://cn-nb2.rains3.com/eee111111/media/2026-12/42/id/original.enc?X-Amz-Signature=abc';

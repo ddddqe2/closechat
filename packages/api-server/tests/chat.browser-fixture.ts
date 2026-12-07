@@ -114,13 +114,13 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
     await submitLogin(page, user.name, password);
     await page.getByRole('button', { name: '稍后再说，先进入聊天' }).click();
     const name = users.find(entry => entry.id !== user.id)!.name;
-    await page.getByText(name, { exact: true }).first().click();
+    await page.getByRole('region', { name: '会话列表' }).getByRole('button', { name, exact: true }).click();
     await page.getByRole('textbox', { name: '输入消息' }).waitFor();
     return page;
   };
   const bad = await browser.newPage({ viewport: { width: 960, height: 780 }, reducedMotion: 'reduce' });
   await submitLogin(bad, sender.name, 'wrong password');
-  await bad.getByText('登录失败').waitFor();
+  await bad.getByText('登录失败', { exact: true }).waitFor();
   await bad.close();
 
   const [desktop, mobile] = await Promise.all([login(sender, 960), login(receiver, 320)]);
@@ -259,20 +259,42 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await desktop.locator('input[type=file]').setInputFiles({ name: 'wide.png', mimeType: 'image/png', buffer: fixture.image });
   await desktop.route('**/api/v1/media/uploads/**', route => route.abort());
   await desktop.getByRole('button', { name: '发送', exact: true }).click();
-  await desktop.getByText('图片发送失败').waitFor();
+  await desktop.getByText('图片发送失败', { exact: true }).waitFor();
   await desktop.unroute('**/api/v1/media/uploads/**');
+  const endpoint = process.env.CLOSECHAT_TEST_S3_ENDPOINT;
+  const puts: Array<{ variant: string; status: number }> = [];
+  let fallbackRequests = 0;
+  const onUploadResponse = (response: import('playwright').Response) => {
+    const url = new URL(response.url());
+    const method = response.request().method();
+    if (endpoint && url.origin === endpoint && method === 'PUT') {
+      puts.push({ variant: url.pathname.split('/').at(-1)!, status: response.status() });
+    }
+    if (url.origin === base && method === 'POST' && /^\/api\/v1\/media\/uploads\/[^/]+$/u.test(url.pathname)) fallbackRequests++;
+  };
+  desktop.on('response', onUploadResponse);
+  const init = desktop.waitForResponse(response => new URL(response.url()).pathname.endsWith('/init')
+    && response.request().method() === 'POST');
   await desktop.getByRole('button', { name: '发送', exact: true }).click();
-  const caption = mobile.getByText('浏览器图文夹具', { exact: true });
-  await caption.waitFor();
-  const frame = mobile.locator('[data-media-preview]').last();
+  assert.equal((await init).status(), 201, 'media initialization must succeed');
+  const photoRow = (page: Page) => page.locator('[data-seq]').filter({ has: page.getByText('浏览器图文夹具', { exact: true }) });
+  const incomingPhoto = photoRow(mobile);
+  const caption = incomingPhoto.getByText('浏览器图文夹具', { exact: true });
+  await incomingPhoto.locator('[data-media-preview]').waitFor();
+  desktop.off('response', onUploadResponse);
+  assert.equal(fallbackRequests, 0, 'the successful send must not use the fallback upload route');
+  if (endpoint) assert.deepEqual(puts.sort((a, b) => a.variant.localeCompare(b.variant)), [
+    { variant: 'original.enc', status: 200 }, { variant: 'preview.enc', status: 200 },
+  ]);
+  const frame = incomingPhoto.locator('[data-media-preview]');
   const before = await frame.boundingBox();
   assert.ok(before && before.width > 120 && before.height < 220);
   resumePreview();
-  await mobile.getByRole('button', { name: '查看大图' }).last().waitFor();
+  await frame.getByRole('button', { name: '查看大图', exact: true }).waitFor();
   await frame.locator('img').evaluate('image => image.decode()');
   const after = await frame.boundingBox();
   assert.deepEqual([after?.width, after?.height], [before.width, before.height]);
-  await mobile.getByRole('button', { name: '查看大图' }).last().click();
+  await frame.getByRole('button', { name: '查看大图', exact: true }).click();
   await mobile.getByRole('menuitem', { name: '查看大图' }).click();
   const viewer = mobile.getByRole('dialog', { name: '聊天图片' });
   const full = viewer.getByAltText('聊天图片大图');
@@ -288,10 +310,9 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
     await mobile.setViewportSize({ width, height: 780 });
     assert.ok(await mobile.evaluate('document.documentElement.scrollWidth <= window.innerWidth'));
   }
-  const own = desktop.getByText('浏览器图文夹具', { exact: true });
-  await own.waitFor();
-  await own.hover();
-  await desktop.getByRole('button', { name: '更多消息操作' }).last().click();
+  const own = photoRow(desktop);
+  await own.getByText('浏览器图文夹具', { exact: true }).hover();
+  await own.getByRole('button', { name: '更多消息操作' }).click();
   await desktop.getByRole('menuitem', { name: '撤回' }).click();
   await caption.waitFor({ state: 'detached' });
   await mobile.getByText('撤回了一条消息', { exact: false }).last().waitFor();
@@ -366,12 +387,16 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   }
   await mobile.getByText('中间消息后', { exact: true }).waitFor();
   const middleRow = desktop.locator('[data-seq]').filter({ has: desktop.getByText('中间消息', { exact: true }) });
+  const middleSeq = await middleRow.getAttribute('data-seq');
+  assert.ok(middleSeq);
   await desktop.setViewportSize({ width: 390, height: 780 });
   await middleRow.getByText('中间消息', { exact: true }).click();
   assert.equal(await middleRow.getByRole('button', { name: '更多消息操作' }).isVisible(), false);
   await desktop.getByRole('menuitem', { name: '撤回' }).click();
   await desktop.setViewportSize({ width: 960, height: 780 });
-  await mobile.getByText('撤回了一条消息', { exact: false }).last().waitFor();
+  for (const page of [desktop, mobile]) {
+    await page.locator('[data-seq="' + middleSeq + '"]').getByText(/撤回了一条消息$/u).waitFor();
+  }
 
   const rowTexts = async (page: Page): Promise<string[]> =>
     page.evaluate("Array.from(document.querySelectorAll('[data-seq]')).map(node => node.textContent || '')");
@@ -409,4 +434,5 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   const blocked = desktop.getByRole('dialog');
   await blocked.getByText('请先添加对方为好友').waitFor();
   await blocked.getByRole('button', { name: '知道了' }).click();
+  assert.deepEqual(pageErrors, [], 'browser runtime errors');
 }

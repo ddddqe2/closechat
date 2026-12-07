@@ -199,7 +199,9 @@ export const api = {
   conversations: () => call<{ conversations: Conversation[] }>(EP.conversations.list),
   openConversation: (username: string) => send<{ conversation_id: string; conversation: Conversation | null }>(EP.conversations.open, { username }),
   initImage: (conversationId: string, input: { width: number; height: number; original: { size: number }; preview: { size: number } }) =>
-    send<ImageUploadTicket>(EP.media.uploadInit(conversationId), input),
+    send<ImageUploadTicket>(EP.media.uploadInit(conversationId), {
+      width: input.width, height: input.height, variants: { original: input.original, preview: input.preview },
+    }),
   async uploadImagePart(ticket: ImageUploadTicket, variant: 'original' | 'preview', bytes: Blob): Promise<void> {
     const target = ticket.uploads[variant];
     const local = !/^https?:/i.test(target.url);
