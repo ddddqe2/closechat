@@ -184,6 +184,18 @@ test('schema source is replayable and supports registration transactions', { ski
       assert.equal(stored?.[0], 1);
       assert.equal(stored?.includes(Buffer.from('RIFF')), false);
 
+      const inline = [await upload(), await upload()];
+      const ordered = inline.map((attachment, index) => ({ media_id: attachment.id, offset: index + 1 }));
+      const appendInline = { conversationId, senderAccountId: owner, senderDeviceId: credentials.get(owner)!.deviceId,
+        clientMsgId: 'image-inline', chatType: 'cloud' as const, now: Date.now(), body: '前中后', inlineMedia: ordered };
+      await assert.rejects(store.append({ ...appendInline, inlineMedia: [ordered[0]!, { media_id: localImage.id, offset: 2 }] }), /invalid_attachment/);
+      const multi = await store.append(appendInline);
+      const history = await store.history(conversationId, { limit: 1, order: 'descending', viewerId: peer });
+      assert.equal(history[0]?.seq, multi.stored.seq);
+      assert.deepEqual(history[0]?.content?.inline_media, inline.map((attachment, index) => ({ offset: index + 1, attachment })));
+      await store.recall({ conversationId, senderAccountId: owner, senderDeviceId: credentials.get(owner)!.deviceId, seq: multi.stored.seq, now: Date.now() });
+      for (const attachment of inline) assert.equal((await request(EP.media.object(attachment.id, 'preview'), peer)).status, 404);
+
       const testS3 = process.env.CLOSECHAT_TEST_S3_ENDPOINT;
       if (process.env.CI) assert.equal(testS3, 'http://127.0.0.1:9000');
       if (testS3) {

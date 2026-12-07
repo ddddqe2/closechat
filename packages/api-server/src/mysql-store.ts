@@ -6,8 +6,8 @@
  */
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import type { Pool, PoolConnection } from 'mysql2/promise';
-import { messageSummary, type ConversationState, type ImageAttachment, type MessageContent } from '@closechat/shared/protocol';
-import type { AppendInput, AppendResult, DeviceKeyStore, HistoryQuery, MessageStore, RecallInput, StoredMessage, SystemMessageInput } from '@closechat/shared/chat-store';
+import { messageSummary, placedImages, type ConversationState, type ImageAttachment, type MessageContent } from '@closechat/shared/protocol';
+import { matchesRequestedImages, messageContent, requestedImages, type AppendInput, type AppendResult, type DeviceKeyStore, type HistoryQuery, type MessageStore, type RecallInput, type StoredMessage, type SystemMessageInput } from '@closechat/shared/chat-store';
 import type { SessionPorts } from './session.ts';
 import { decodePlaintext, encodePlaintext, openMessage, sealMessage } from '@closechat/shared/crypto';
 
@@ -36,7 +36,7 @@ const messageColumns = `BIN_TO_UUID(m.conversation_id) AS conversation_id, m.seq
   BIN_TO_UUID(m.sender_account_id) AS sender_account_id, BIN_TO_UUID(m.sender_device_id) AS sender_device_id,
   m.chat_type, m.body_ciphertext, UNIX_TIMESTAMP(m.created_at) * 1000 AS created_at_ms`;
 
-const extensionColumns = `m.content_format, m.system_kind, m.recalled_at, m.anchor_seq, BIN_TO_UUID(m.audience_account_id) AS audience_account_id,
+const extensionColumns = `m.content_format, m.system_kind, m.recalled_at, BIN_TO_UUID(m.audience_account_id) AS audience_account_id,
   (SELECT replied.recalled_at FROM messages replied WHERE replied.conversation_id = m.conversation_id AND replied.seq = m.reply_seq) AS reply_recalled_at`;
 
 /** A rotated refresh token stays usable this long, so concurrent pages cannot log each other out. */
@@ -53,12 +53,19 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
 
   private extensionReady = true;
 
+  private anchorReady = true;
+
   setMessageExtensionReady(ready: boolean): void {
     this.extensionReady = ready;
   }
 
+  setMessageAnchorReady(ready: boolean): void {
+    this.anchorReady = ready;
+  }
+
   private get selectedMessageColumns(): string {
-    return this.extensionReady ? messageColumns + ', ' + extensionColumns : messageColumns;
+    if (!this.extensionReady) return messageColumns;
+    return messageColumns + ', ' + extensionColumns + (this.anchorReady ? ', m.anchor_seq' : '');
   }
 
   constructor(business: Pool, keys: Pool, messageKey: string, kekKey: string) {
@@ -118,8 +125,9 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
   }
 
   async append(input: AppendInput): Promise<AppendResult> {
+    const images = requestedImages(input);
     if (input.chatType === 'secret') throw new Error('secret_unsupported');
-    if (!this.extensionReady && (input.replySeq !== undefined || input.mediaId)) throw new Error('message_upgrade_pending');
+    if (!this.extensionReady && (input.replySeq !== undefined || images.length)) throw new Error('message_upgrade_pending');
     const connection = await this.business.getConnection();
     try {
       await connection.beginTransaction();
@@ -128,7 +136,7 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
       if (existing) {
         const previous = this.readContent(existing);
         if (existing.conversation_id !== input.conversationId || existing.sender_account_id !== input.senderAccountId
-          || previous.text !== input.body || previous.attachment?.id !== input.mediaId || previous.reply_to?.reply_to_msg_id !== input.replySeq) {
+          || previous.text !== input.body || !matchesRequestedImages(input, previous) || previous.reply_to?.reply_to_msg_id !== input.replySeq) {
           throw new Error('duplicate_conflict');
         }
         await connection.commit();
@@ -142,22 +150,25 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
         const original = this.readContent(target);
         content.reply_to = {
           reply_to_msg_id: input.replySeq, quote_text: original.text.slice(0, 240), sender_account_id: target.sender_account_id,
-          ...(original.attachment ? { reply_media: 'image' } : {}),
+          ...(placedImages(original).length ? { reply_media: 'image' } : {}),
         };
       }
-      if (input.mediaId) {
+      const placed: NonNullable<MessageContent['inline_media']> = [];
+      for (const image of [...images].sort((left, right) => left.media_id.localeCompare(right.media_id))) {
         const [rows] = await connection.execute(
           'SELECT descriptor FROM media_objects WHERE media_id = UUID_TO_BIN(?) AND conversation_id = UUID_TO_BIN(?) AND owner_id = UUID_TO_BIN(?) AND message_seq IS NULL AND expires_at > UTC_TIMESTAMP(3) AND (JSON_EXTRACT(descriptor, \'$.ready\') IS NULL OR JSON_EXTRACT(descriptor, \'$.ready\') = TRUE) FOR UPDATE',
-          [input.mediaId, input.conversationId, input.senderAccountId],
+          [image.media_id, input.conversationId, input.senderAccountId],
         );
         const media = (rows as Array<{ descriptor: { attachment: ImageAttachment } | string }>)[0];
         if (!media) throw new Error('invalid_attachment');
-        const descriptor = typeof media.descriptor === 'string' ? JSON.parse(media.descriptor) : media.descriptor;
-        content.attachment = descriptor.attachment;
+        const descriptor = typeof media.descriptor === 'string' ? JSON.parse(media.descriptor) as { attachment: ImageAttachment } : media.descriptor;
+        placed[images.indexOf(image)] = { offset: image.offset, attachment: descriptor.attachment };
       }
+      if (input.inlineMedia) content.inline_media = placed;
+      else if (placed[0]) content.attachment = placed[0].attachment;
       const stored = await this.insertMessage(connection, input, content);
-      if (input.mediaId) {
-        await connection.execute('UPDATE media_objects SET message_seq = ? WHERE media_id = UUID_TO_BIN(?)', [stored.seq, input.mediaId]);
+      for (const image of images) {
+        await connection.execute('UPDATE media_objects SET message_seq = ? WHERE media_id = UUID_TO_BIN(?)', [stored.seq, image.media_id]);
       }
       await connection.commit();
       return { duplicate: false, stored };
@@ -245,14 +256,29 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
     const [nextRows] = await connection.query('SELECT LAST_INSERT_ID() AS next_seq');
     const seq = Number((nextRows as Array<{ next_seq: number }>)[0]!.next_seq);
     const messageId = randomUUID();
-    const rich = Boolean(content.attachment || content.reply_to || content.system);
+    const rich = Boolean(placedImages(content).length || content.reply_to || content.system);
     const body = seal(this.bodyKey, Buffer.from(rich ? JSON.stringify(content) : content.text, 'utf8'));
+    // 锚点列可以晚于其他扩展列补齐：缺列时只让系统消息退回自己的序号，不让整条发送失败。
+    const anchored = rich && anchorSeq !== undefined && this.anchorReady;
+    const extraColumns: string[] = [];
+    const extraValues: string[] = [];
+    const extraParams: Array<string | number | null> = [];
+    if (rich) {
+      extraColumns.push('content_format', 'system_kind', 'reply_seq', 'audience_account_id');
+      extraValues.push('1', '?', '?', 'UUID_TO_BIN(?)');
+      extraParams.push(content.system?.kind ?? null, content.reply_to?.reply_to_msg_id ?? null, audienceAccountId ?? null);
+    }
+    if (anchored) {
+      extraColumns.push('anchor_seq');
+      extraValues.push('?');
+      extraParams.push(anchorSeq);
+    }
     await connection.execute(
       'INSERT INTO messages (conversation_id, seq, message_id, sender_account_id, sender_device_id, client_msg_id, chat_type, body_ciphertext, key_version, created_at'
-        + (rich ? ', content_format, system_kind, reply_seq, audience_account_id, anchor_seq' : '') + ') VALUES (UUID_TO_BIN(?), ?, UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?, ?, ?, 1, FROM_UNIXTIME(? / 1000)'
-        + (rich ? ', 1, ?, ?, UUID_TO_BIN(?), ?)' : ')'),
+        + extraColumns.map(column => ', ' + column).join('') + ') VALUES (UUID_TO_BIN(?), ?, UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?, ?, ?, 1, FROM_UNIXTIME(? / 1000)'
+        + extraValues.map(value => ', ' + value).join('') + ')',
       [input.conversationId, seq, messageId, input.senderAccountId, input.senderDeviceId, input.clientMsgId, input.chatType,
-        body, input.now, ...(rich ? [content.system?.kind ?? null, content.reply_to?.reply_to_msg_id ?? null, audienceAccountId ?? null, anchorSeq ?? null] : [])],
+        body, input.now, ...extraParams],
     );
     await connection.execute(
       'INSERT INTO message_deliveries (device_id, conversation_id, seq) SELECT d.device_id, m.conversation_id, ? FROM conversation_members m JOIN devices d ON d.account_id = m.account_id WHERE m.conversation_id = UUID_TO_BIN(?) AND d.revoked_at IS NULL AND (? IS NULL OR m.account_id = UUID_TO_BIN(?))',
@@ -263,7 +289,7 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
       sender_account_id: input.senderAccountId, sender_device_id: input.senderDeviceId,
       chat_type: input.chatType, body: content.text, content, created_at: input.now,
       ...(audienceAccountId ? { audienceAccountId } : {}),
-      ...(anchorSeq !== undefined ? { anchorSeq } : {}),
+      ...(anchored ? { anchorSeq } : {}),
     };
   }
 
@@ -427,10 +453,26 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
 
   async sealForDevice(deviceId: string, plaintext: Buffer): Promise<string> {
     const key = await this.deviceKey(deviceId);
+    try { return this.sealWithDeviceKey(key, plaintext); }
+    finally { key.fill(0); }
+  }
+
+  async sealHistoryForDevice(messages: readonly StoredMessage[], deviceId: string) {
+    if (!messages.length) return [];
+    const key = await this.deviceKey(deviceId);
+    try {
+      return messages.map(message => ({
+        seq: message.seq, sender: message.sender_account_id, at: message.created_at,
+        ...(message.anchorSeq === undefined ? {} : { anchor_seq: message.anchorSeq }),
+        ciphertext: this.sealWithDeviceKey(key, Buffer.from(JSON.stringify(messageContent(message)), 'utf8')),
+      }));
+    } finally { key.fill(0); }
+  }
+
+  private sealWithDeviceKey(key: Buffer, plaintext: Buffer): string {
     const timestamp = Math.floor(Date.now() / 1000);
     const header = { salt: 0n, sessionId: 0n, msgId: BigInt(timestamp) << 32n, seqNo: 0, timestamp };
-    try { return sealMessage(key, encodePlaintext(header, plaintext), 'server-to-client').toString('base64'); }
-    finally { key.fill(0); }
+    return sealMessage(key, encodePlaintext(header, plaintext), 'server-to-client').toString('base64');
   }
 
   async openFromDevice(deviceId: string, packet: Buffer): ReturnType<DeviceKeyStore['openFromDevice']> {

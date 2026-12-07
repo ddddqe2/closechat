@@ -7,7 +7,6 @@ import type { TestContext } from 'node:test';
 import type { Pool } from 'mysql2/promise';
 import { chromium, type Page } from 'playwright';
 import { ChatGateway } from '@closechat/ws-server/src/gateway.ts';
-import { messageContent } from '@closechat/shared/chat-store';
 import { DeviceHandshake, loadServerKeys } from '../src/handshake.ts';
 import { createServer } from 'node:http';
 import { createChatApi } from '../src/http.ts';
@@ -56,11 +55,12 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await seedThrough(127);
   const target = await append('browser-anchor', '远端引用锚点');
   assert.equal(target.stored.seq, 128);
-  last = target.stored.seq;
-  await seedThrough(3528);
+  const tall = await append('browser-tall-row', '混合高度的历史行。'.repeat(320));
+  last = tall.stored.seq;
+  // 引用和原消息相距七十余页。
+  await seedThrough(3650);
   const reply = await append('browser-reply', '第三页回复', target.stored.seq);
   last = reply.stored.seq;
-  await seedThrough(3650);
 
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
   const handshake = new DeviceHandshake(loadServerKeys(privateKey), store);
@@ -75,11 +75,7 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   const social: SocialDeps = {
     pool, store, presence: async () => ({}),
     events: { toAccount: (id, frame) => gateway.emit(id, frame), publishMessage: message => gateway.publishCommitted(message) },
-    history: (messages, deviceId) => Promise.all(messages.map(async message => ({
-      seq: message.seq, sender: message.sender_account_id, at: message.created_at,
-      ...(message.anchorSeq === undefined ? {} : { anchor_seq: message.anchorSeq }),
-      ciphertext: await store.sealForDevice(deviceId, Buffer.from(JSON.stringify(messageContent(message)))),
-    }))),
+    history: (messages, deviceId) => store.sealHistoryForDevice(messages, deviceId),
   };
   const server = createServer(createChatApi({ pool, registrationLimiter: limiter, sessions, sessionPorts: store, handshake,
     ensureDevice: (id, deviceId, label) => store.ensureDevice(id, deviceId, label),
@@ -126,22 +122,139 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await bad.close();
 
   const [desktop, mobile] = await Promise.all([login(sender, 960), login(receiver, 320)]);
-  const earlier = mobile.getByRole('button', { name: '加载更早的消息' });
-  await earlier.click();
-  await earlier.click();
-  await mobile.getByRole('button', { name: /远端引用锚点/ }).click();
+  const fold = desktop.getByRole('button', { name: '展开侧栏' });
+  const theme = desktop.getByRole('button', { name: '切换主题' });
+  const conversationsPane = desktop.getByRole('region', { name: '会话列表' });
+  const splitWidth = desktop.getByRole('separator', { name: '调整会话列表宽度' });
+  const splitHeight = desktop.getByRole('separator', { name: '调整发送区域高度' });
+  await fold.waitFor();
+  const sidebar = desktop.getByRole('complementary', { name: '导航侧栏' });
+  assert.ok(Math.abs((await sidebar.boundingBox())!.width - 62) < 1);
+  const navigationLinks = sidebar.getByRole('navigation', { name: '主导航' }).getByRole('link');
+  const scale = await navigationLinks.evaluateAll(`links => links.map(link => {
+    const icon = link.querySelector('svg').getBoundingClientRect();
+    const font = parseFloat(getComputedStyle(link).fontSize);
+    return [icon.width / font, icon.height / font];
+  })`) as number[][];
+  assert.equal(scale.length, 3);
+  assert.ok(scale.flat().every(value => Math.abs(value - 1.2) < 0.02));
+  assert.equal(await theme.isVisible(), false);
+  assert.ok(Math.abs((await conversationsPane.boundingBox())!.width - 94) < 1);
+  await splitWidth.press('ArrowLeft');
+  await splitWidth.press('ArrowLeft');
+  await splitWidth.press('ArrowLeft');
+  assert.ok(Math.abs((await conversationsPane.boundingBox())!.width - 60) < 1);
+  const widthHandle = (await splitWidth.boundingBox())!;
+  const x = widthHandle.x + widthHandle.width / 2;
+  const y = widthHandle.y + widthHandle.height / 2;
+  await desktop.mouse.move(x, y);
+  await desktop.mouse.down();
+  await desktop.mouse.move(x + 12, y + 80, { steps: 4 });
+  assert.equal(await desktop.evaluate('document.body.style.cursor'), 'ew-resize');
+  await desktop.mouse.up();
+  assert.equal(await desktop.evaluate('document.body.style.cursor'), '');
+  await splitHeight.press('ArrowUp');
+  await fold.click();
+  await theme.waitFor();
+  assert.ok(Math.abs((await sidebar.boundingBox())!.width - 260) < 1);
+  assert.equal(await conversationsPane.isVisible(), true);
+  const layoutKey = 'closechat.ui-layout.v1';
+  const storedLayout = await desktop.evaluate(`JSON.parse(localStorage.getItem('${layoutKey}'))`);
+  assert.deepEqual(storedLayout, { sidebarCollapsed: false, listWidth: 72, composerHeight: 148 });
+  await desktop.reload();
+  await desktop.getByRole('button', { name: '折叠侧栏' }).waitFor();
+  await splitHeight.waitFor();
+  assert.ok(Math.abs((await conversationsPane.boundingBox())!.width - 72) < 1);
+  assert.equal(await splitHeight.getAttribute('aria-valuenow'), '148');
+  await desktop.getByRole('button', { name: '账户菜单' }).click();
+  await desktop.getByRole('menuitem', { name: '退出登录' }).click();
+  const signOut = desktop.getByRole('dialog', { name: '退出登录' });
+  await signOut.getByRole('button', { name: '取消' }).click();
+  await signOut.waitFor({ state: 'hidden' });
+  await desktop.getByRole('button', { name: '折叠侧栏' }).click();
+  assert.equal(await theme.isVisible(), false);
+  assert.equal(await mobile.getByRole('button', { name: /展开侧栏|折叠侧栏/ }).isVisible(), false);
+  const pageErrors: string[] = [];
+  for (const page of [desktop, mobile]) page.on('pageerror', error => pageErrors.push(error.message));
+  const historyResponse = mobile.waitForResponse(response => new URL(response.url()).pathname.endsWith('/messages'));
+  await mobile.reload();
+  const initialHistory = await historyResponse;
+  assert.equal(initialHistory.status(), 200);
+  const authorization = await initialHistory.request().headerValue('authorization');
+  assert.ok(authorization);
+  const history = initialHistory.url();
+  const conversations = new URL(history);
+  conversations.pathname = conversations.pathname.replace(/\/[^/]+\/messages$/, '');
+  const overlapping = await Promise.all([history, history + '?around_seq=128', conversations.href]
+    .map(url => fetch(url, { headers: { authorization } })));
+  assert.deepEqual(overlapping.map(response => response.status), [200, 200, 200]);
+  const [latestPage, anchoredPage] = await Promise.all(overlapping.slice(0, 2).map(async response =>
+    await response.json() as { data: { messages: Array<{ seq: number }> } }));
+  assert.equal(latestPage?.data.messages.length, 50);
+  assert.ok(anchoredPage?.data.messages.some(message => message.seq === 128));
+  assert.ok(await overlapping[2]!.json());
+
+  const list = mobile.getByLabel('消息历史');
+  async function assertViewport(label: string): Promise<void> {
+    const visible = await list.evaluate(`async list => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const view = list.getBoundingClientRect();
+      return [...list.querySelectorAll('[data-seq]')].some(row => {
+        const rect = row.getBoundingClientRect();
+        return rect.bottom > view.top && rect.top < view.bottom;
+      });
+    }`);
+    assert.equal(visible, true, label);
+    assert.deepEqual(pageErrors, []);
+  }
+  const quote = mobile.getByRole('button', { name: /远端引用锚点/ });
+  await quote.click();
   await mobile.getByText('远端引用锚点', { exact: true }).waitFor();
-  await mobile.getByRole('button', { name: '加载更新的消息' }).click();
+  await assertViewport('far quote leaves rows inside the viewport');
+  for (const [label, cursor] of [['加载更新的消息', 'after_seq'], ['加载更早的消息', 'before_seq']] as const) {
+    const response = mobile.waitForResponse(result => new URL(result.url()).searchParams.has(cursor));
+    if (cursor === 'after_seq') await mobile.getByRole('button', { name: label }).click();
+    else await list.evaluate('list => { list.scrollTop = 0; }');
+    assert.equal((await response).status(), 200);
+    await list.and(mobile.locator('[aria-busy="false"]')).waitFor();
+    await assertViewport(label);
+  }
+  for (const fraction of [0.85, 0.2, 0.65, 0.1, 0.5]) {
+    await list.evaluate(`list => { list.scrollTop = (list.scrollHeight - list.clientHeight) * ${fraction}; }`);
+    await assertViewport('rapid scroll at ' + fraction);
+  }
+  const mounted = await list.locator('[data-seq]').count();
+  assert.ok(mounted > 0 && mounted < 90, 'mounted message rows stay bounded: ' + mounted);
   await mobile.getByRole('button', { name: '返回引用消息' }).click();
   await mobile.getByText('第三页回复', { exact: true }).waitFor();
-  await mobile.getByRole('button', { name: '回到最新消息' }).click();
-  await mobile.getByRole('button', { name: '回到最新消息' }).waitFor({ state: 'hidden' });
+  await assertViewport('quote return leaves rows inside the viewport');
+  const latest = mobile.getByRole('button', { name: '回到最新消息' });
+  if (await latest.isVisible()) await latest.click();
+  await latest.waitFor({ state: 'hidden' });
+  await assertViewport('return to latest leaves rows inside the viewport');
 
   let resumePreview: () => void = () => undefined;
   const previewGate = new Promise<void>(resolve => { resumePreview = resolve; });
   await mobile.route('**/api/v1/media/*/preview', async route => { await previewGate; await route.continue(); });
+  const editor = desktop.getByRole('textbox', { name: '输入消息' });
+  const split = desktop.getByRole('separator', { name: '调整发送区域高度' });
+  const originalPane = await desktop.locator('[data-chat-composer]').boundingBox();
+  const handle = await split.boundingBox();
+  assert.ok(originalPane && handle);
+  await desktop.mouse.move(handle.x + handle.width / 2, handle.y + 4);
+  await desktop.mouse.down();
+  await desktop.mouse.move(handle.x + handle.width / 2, handle.y - 72, { steps: 6 });
+  await desktop.mouse.up();
+  const expandedPane = await desktop.locator('[data-chat-composer]').boundingBox();
+  const sendBox = await desktop.getByRole('button', { name: '发送', exact: true }).boundingBox();
+  const editorBox = await editor.boundingBox();
+  assert.ok(expandedPane && expandedPane.height > originalPane.height + 60);
+  assert.ok(sendBox && editorBox && sendBox.x >= editorBox.x + editorBox.width);
+  assert.equal(await mobile.getByRole('separator', { name: '调整发送区域高度' }).isVisible(), false);
+
+  await editor.fill('浏览器图文夹具');
+  await editor.press('Home');
   await desktop.locator('input[type=file]').setInputFiles({ name: 'wide.png', mimeType: 'image/png', buffer: fixture.image });
-  await desktop.getByRole('textbox', { name: '输入消息' }).fill('浏览器图文夹具');
   await desktop.route('**/api/v1/media/uploads/**', route => route.abort());
   await desktop.getByRole('button', { name: '发送', exact: true }).click();
   await desktop.getByText('图片发送失败').waitFor();
@@ -158,7 +271,16 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   const after = await frame.boundingBox();
   assert.deepEqual([after?.width, after?.height], [before.width, before.height]);
   await mobile.getByRole('button', { name: '查看大图' }).last().click();
-  await mobile.getByRole('dialog').getByAltText('聊天图片大图').waitFor();
+  await mobile.getByRole('menuitem', { name: '查看大图' }).click();
+  const viewer = mobile.getByRole('dialog', { name: '聊天图片' });
+  const full = viewer.getByAltText('聊天图片大图');
+  await full.evaluate('image => image.decode()');
+  await viewer.getByRole('button', { name: '放大', exact: true }).click();
+  const zoomed = await full.boundingBox();
+  assert.ok(zoomed && Math.abs(zoomed.width / zoomed.height - 8) < 0.05);
+  await viewer.getByRole('button', { name: '恢复适屏' }).click();
+  const fitted = await full.boundingBox();
+  assert.ok(fitted && fitted.width < zoomed.width);
   await mobile.keyboard.press('Escape');
   for (const width of [320, 600, 960]) {
     await mobile.setViewportSize({ width, height: 780 });
@@ -171,6 +293,111 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await desktop.getByRole('menuitem', { name: '撤回' }).click();
   await caption.waitFor({ state: 'detached' });
   await mobile.getByText('撤回了一条消息', { exact: false }).last().waitFor();
+  await mobile.setViewportSize({ width: 320, height: 780 });
+  const mobileInput = mobile.getByRole('textbox', { name: '输入消息' });
+  const mobileSend = mobile.getByRole('button', { name: '发送', exact: true });
+  const mobileUpload = mobile.getByRole('button', { name: '选择图片' });
+  const oneLine = await mobileInput.boundingBox();
+  const left = await mobileUpload.boundingBox();
+  const right = await mobileSend.boundingBox();
+  assert.ok(oneLine && left && right && Math.abs(oneLine.y - left.y) <= 1 && Math.abs(oneLine.y - right.y) <= 1);
+  await mobile.locator('input[type=file]').setInputFiles({ name: 'phone.png', mimeType: 'image/png', buffer: fixture.image });
+  async function assertDraftCrop(preview: ReturnType<Page['getByAltText']>) {
+    const { ratio, fit, position } = await preview.evaluate(`async image => {
+      await image.decode();
+      const bounds = image.getBoundingClientRect();
+      const style = getComputedStyle(image);
+      return { ratio: bounds.width / bounds.height, fit: style.objectFit, position: style.objectPosition };
+    }`) as { ratio: number; fit: string; position: string };
+    assert.ok(Math.abs(ratio - 7 / 2) < 0.025);
+    assert.equal(fit, 'cover');
+    assert.equal(position, '50% 50%');
+  }
+  await assertDraftCrop(mobile.getByLabel('待发送图片').getByAltText('phone.png'));
+  assert.equal(await mobileInput.locator('img').count(), 0);
+  await mobileInput.fill('移动端文字在前');
+  await mobileSend.click();
+  const mobileMixed = desktop.locator('[data-seq]').filter({ has: desktop.getByText('移动端文字在前', { exact: true }) });
+  await mobileMixed.locator('[data-media-preview]').waitFor();
+  assert.deepEqual(await mobileMixed.getByText('移动端文字在前').evaluate(`text =>
+    text.nextElementSibling?.hasAttribute('data-media-preview')`), true);
+  const pasteImage = async () => {
+    const transfer = await desktop.evaluateHandle(`() => {
+      const bytes = Uint8Array.from(atob(${JSON.stringify(fixture.image.toString('base64'))}), ch => ch.charCodeAt(0));
+      const data = new DataTransfer();
+      data.items.add(new File([bytes], 'clipboard.png', { type: 'image/png' }));
+      return data;
+    }`);
+    try { await editor.dispatchEvent('paste', { clipboardData: transfer }); }
+    finally { await transfer.dispose(); }
+  };
+  await editor.fill('图前');
+  await editor.press('End');
+  await pasteImage();
+  await assertDraftCrop(editor.getByAltText('clipboard.png'));
+  await editor.press('Backspace');
+  assert.equal(await editor.locator('[data-draft-image]').count(), 0);
+  await pasteImage();
+  await desktop.keyboard.insertText('图间');
+  await pasteImage();
+  await desktop.keyboard.insertText('图后');
+  assert.equal(await editor.locator('[data-draft-image]').count(), 2);
+  await desktop.getByRole('button', { name: '发送', exact: true }).click();
+  const ordered = mobile.locator('[data-seq]').filter({ has: mobile.getByText('图后', { exact: true }) });
+  await ordered.getByText('图后', { exact: true }).waitFor();
+  assert.deepEqual(await ordered.locator('[data-media-preview]').count(), 2);
+  const order = await ordered.getByText('图后', { exact: true }).evaluate(`node => {
+    const bubble = node.closest('[aria-haspopup="menu"]');
+    return [...bubble.childNodes].map(child => child instanceof HTMLElement && child.hasAttribute('data-media-preview') ? '图片' : child.textContent);
+  }`);
+  assert.deepEqual(order, ['图前', '图片', '图间', '图片', '图后']);
+  await ordered.getByText('图后', { exact: true }).click();
+  await mobile.getByRole('menuitem', { name: '回复' }).waitFor();
+  assert.equal(await mobile.getByRole('menuitem', { name: '撤回' }).count(), 0);
+  await mobile.keyboard.press('Escape');
+
+  // 撤回中间那条：提示必须落在原气泡的位置，两侧都看得到。
+  for (const text of ['中间消息前', '中间消息', '中间消息后']) {
+    await desktop.getByRole('textbox', { name: '输入消息' }).fill(text);
+    await desktop.getByRole('button', { name: '发送', exact: true }).click();
+    await desktop.getByText(text, { exact: true }).waitFor();
+  }
+  await mobile.getByText('中间消息后', { exact: true }).waitFor();
+  const middleRow = desktop.locator('[data-seq]').filter({ has: desktop.getByText('中间消息', { exact: true }) });
+  await desktop.setViewportSize({ width: 390, height: 780 });
+  await middleRow.getByText('中间消息', { exact: true }).click();
+  assert.equal(await middleRow.getByRole('button', { name: '更多消息操作' }).isVisible(), false);
+  await desktop.getByRole('menuitem', { name: '撤回' }).click();
+  await desktop.setViewportSize({ width: 960, height: 780 });
+  await mobile.getByText('撤回了一条消息', { exact: false }).last().waitFor();
+
+  const rowTexts = async (page: Page): Promise<string[]> =>
+    page.evaluate("Array.from(document.querySelectorAll('[data-seq]')).map(node => node.textContent || '')");
+  const placed = async (label: string, page: Page): Promise<void> => {
+    const texts = await rowTexts(page);
+    const before = texts.findIndex(text => text.includes('中间消息前'));
+    // 图片那条撤回提示更早，只在锚点之后找这一条。
+    const line = texts.findIndex((text, index) => index > before && text.includes('撤回了一条消息'));
+    const after = texts.findIndex(text => text.includes('中间消息后'));
+    assert.ok(before >= 0, label + ' keeps the earlier message');
+    assert.equal(line, before + 1, label + ' shows the recall line where the bubble was');
+    assert.equal(after, line + 1, label + ' keeps the later message after the line');
+  };
+  await placed('desktop', desktop);
+  await placed('mobile', mobile);
+
+  // 刷新走的是 HTTP 历史而不是实时帧，锚点必须同样把提示放回原位。
+  await mobile.reload();
+  await mobile.getByRole('textbox', { name: '输入消息' }).waitFor();
+  await mobile.getByText('中间消息后', { exact: true }).waitFor();
+  await placed('mobile after reload', mobile);
+
+  // 向上滚动后底部快捷入口出现，回到最新消息后消失。
+  await mobile.evaluate("(function(){ const list = document.querySelector('[aria-label=\"消息历史\"]'); if (list) list.scrollTop = Math.max(0, list.scrollTop - 320); })()");
+  await mobile.getByRole('button', { name: '回到最新消息' }).waitFor();
+  await mobile.getByRole('button', { name: '回到最新消息' }).click();
+  await mobile.getByRole('button', { name: '回到最新消息' }).waitFor({ state: 'hidden' });
+
   await fixture.pool.execute(
     "UPDATE friends SET status = 'removed' WHERE (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?)) OR (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?))",
     [sender.id, receiver.id, receiver.id, sender.id],

@@ -2,8 +2,8 @@
  * Process-local implementation of the delivery contract, used for development and
  * for exercising the gateway without a database. Restarting it loses state by design.
  */
-import { messageContent, type AppendInput, type AppendResult, type DeviceKeyStore, type HistoryQuery, type MessageStore, type RecallInput, type StoredMessage, type SystemMessageInput } from '@closechat/shared/chat-store';
-import { messageSummary, type ConversationState, type ImageAttachment, type MessageContent } from '@closechat/shared/protocol';
+import { matchesRequestedImages, messageContent, requestedImages, type AppendInput, type AppendResult, type DeviceKeyStore, type HistoryQuery, type MessageStore, type RecallInput, type StoredMessage, type SystemMessageInput } from '@closechat/shared/chat-store';
+import { messageSummary, placedImages, type ConversationState, type ImageAttachment, type MessageContent } from '@closechat/shared/protocol';
 
 interface Conversation {
   id: string;
@@ -70,22 +70,26 @@ export class MemoryStore implements MessageStore {
     const existing = this.idempotency.get(key);
     if (existing) {
       if (existing.conversation_id !== input.conversationId || existing.body !== input.body
-        || existing.content?.reply_to?.reply_to_msg_id !== input.replySeq || existing.content?.attachment?.id !== input.mediaId) throw new Error('duplicate_conflict');
+        || existing.content?.reply_to?.reply_to_msg_id !== input.replySeq || !matchesRequestedImages(input, messageContent(existing))) throw new Error('duplicate_conflict');
       return { stored: this.project(existing), duplicate: true };
     }
     if (!this.conversationFriends.has(input.conversationId)) throw new Error('not_friends');
-    const staged = input.mediaId ? this.uploaded.get(input.mediaId) : undefined;
-    if (input.mediaId && (!staged || staged.conversationId !== input.conversationId || staged.ownerId !== input.senderAccountId)) throw new Error('invalid_attachment');
+    const images = requestedImages(input).map(image => {
+      const staged = this.uploaded.get(image.media_id);
+      if (!staged || staged.conversationId !== input.conversationId || staged.ownerId !== input.senderAccountId) throw new Error('invalid_attachment');
+      return { offset: image.offset, attachment: staged.attachment };
+    });
     const target = input.replySeq === undefined ? undefined : this.messages.get(input.conversationId)?.find(row => row.seq === input.replySeq);
     if (input.replySeq !== undefined && (!target || target.content?.system || this.recalled.has(target.server_msg_id))) throw new Error('invalid_reply');
     const content: MessageContent = { text: input.body };
     if (target) content.reply_to = {
       reply_to_msg_id: target.seq, quote_text: target.body.slice(0, 240), sender_account_id: target.sender_account_id,
-      ...(target.content?.attachment ? { reply_media: 'image' } : {}),
+      ...(placedImages(messageContent(target)).length ? { reply_media: 'image' } : {}),
     };
-    if (staged) content.attachment = staged.attachment;
+    if (input.inlineMedia) content.inline_media = images;
+    else if (images[0]) content.attachment = images[0].attachment;
     const stored = this.insert(input, content);
-    if (staged) this.uploaded.delete(staged.attachment.id);
+    for (const image of images) this.uploaded.delete(image.attachment.id);
     return { stored, duplicate: false };
   }
 

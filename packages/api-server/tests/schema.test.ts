@@ -8,7 +8,7 @@ import { test } from 'node:test';
 
 import { resolveDatabaseTargets } from '../src/database.ts';
 import { chatMessageExtensionColumns, databaseSchema } from '../src/schema.ts';
-import { isPendingChatMessageExtension, planSchema } from '../src/schema-reconcile.ts';
+import { isDeferredMessageColumn, isPendingChatMessageExtension, planSchema } from '../src/schema-reconcile.ts';
 import type { TableDefinition } from '../src/schema.ts';
 
 
@@ -36,6 +36,14 @@ test('the legacy runtime permits only the named additive media upgrade', () => {
   assert.equal(isPendingChatMessageExtension({ table: 'messages', sql: 'CREATE TABLE IF NOT EXISTS messages' }), false);
   assert.equal(isPendingChatMessageExtension({ table: 'media_objects', sql: 'CREATE TABLE IF NOT EXISTS media_objects' }), true);
   assert.equal(isPendingChatMessageExtension({ table: 'media_objects', sql: 'ALTER TABLE media_objects DROP COLUMN descriptor' }), false);
+});
+
+test('the anchor column degrades one display rule instead of the whole media upgrade', () => {
+  const anchor = { table: 'messages', sql: 'ALTER TABLE `messages` ADD COLUMN `anchor_seq` BIGINT UNSIGNED NULL' };
+  assert.equal(isDeferredMessageColumn(anchor), true);
+  assert.equal(isPendingChatMessageExtension(anchor), true);
+  assert.equal(isDeferredMessageColumn({ table: 'messages', sql: 'ALTER TABLE `messages` ADD COLUMN `content_format` TINYINT UNSIGNED NOT NULL DEFAULT 0' }), false);
+  assert.equal(isDeferredMessageColumn({ table: 'media_objects', sql: 'CREATE TABLE IF NOT EXISTS media_objects' }), false);
 });
 
 test('incremental planner keeps existing rows and flags unsafe additions', () => {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { PROTOCOL_VERSION, parseClientFrame } from '../../packages/shared/src/protocol.ts';
+import { PROTOCOL_VERSION, parseClientFrame, parseSendMessageBody } from '../../packages/shared/src/protocol.ts';
 
 test('known client frames parse and unknown shapes are refused', () => {
   assert.ok(parseClientFrame({ type: 'ping', nonce: 'n' }));
@@ -29,4 +29,18 @@ test('read and acknowledgement frames reject malformed input', () => {
   assert.equal(parseClientFrame({ type: 'message.read', conversation_id: 'c', seq: 1.5 }), null);
   assert.ok(parseClientFrame({ type: 'sync.ack', message_ids: ['a'] }));
   assert.equal(parseClientFrame({ type: 'sync.ack', message_ids: [] }), null);
+});
+
+test('inline media preserves ordered UTF-16 positions and rejects malformed placements', () => {
+  const first = '019adbbe-5100-7000-8000-000000000002';
+  const second = '019adbbe-5100-7000-8000-000000000003';
+  const text = '前😄后';
+  const one = { media_id: first, offset: 1 };
+  const two = { media_id: second, offset: 3 };
+  assert.deepEqual(parseSendMessageBody({ text, inline_media: [one, two] }), { text, inline_media: [one, two] });
+  assert.deepEqual(parseSendMessageBody({ text: '', media_id: first }), { text: '', media_id: first });
+  for (const inline_media of [[one, one], [two, one], [null], [{ ...one, offset: 2 }], [{ ...one, offset: 9 }], []]) {
+    assert.equal(parseSendMessageBody({ text, inline_media }), null);
+  }
+  assert.equal(parseSendMessageBody({ text, media_id: first, inline_media: [two] }), null);
 });

@@ -261,6 +261,70 @@ test('text, image and mixed recall use the same encrypted online and offline del
   assert.equal(bodies[3].reply_to.reply_media, 'image');
 });
 
+test('inline images retain text positions across the encrypted message and idempotent retry', async t => {
+  const h = await harness();
+  t.after(() => h.close());
+  const sender = await Client.open(h.url);
+  const receiver = await Client.open(h.url);
+  await sender.auth('token-a', 'dev-a');
+  await receiver.auth('token-b', 'dev-b');
+  const ids = ['019adbbe-5100-7000-8000-000000000005', '019adbbe-5100-7000-8000-000000000006'];
+  for (const id of ids) h.store.stageImage('conv-1', 'acc-a', { id, kind: 'image', width: 800, height: 600, bytes: 100, mime: 'image/webp' });
+  const placements = [{ media_id: ids[0], offset: 1 }, { media_id: ids[1], offset: 2 }];
+  const send = (request_id: string, inline_media: typeof placements) => {
+    const ciphertext = sender.seal(h.fixtures.get('dev-a')!, Buffer.from(JSON.stringify({ text: '前中后', inline_media }))).toString('base64');
+    sender.send({ type: 'message.send', request_id, client_msg_id: 'ordered', conversation_id: 'conv-1', chat_type: 'cloud', ciphertext });
+    return sender.next(frame => frame.request_id === request_id, request_id);
+  };
+  const ack = await send('first', placements);
+  assert.equal(ack.type, 'message.ack');
+  const { message } = await receiver.next(frame => frame.type === 'message.new', 'ordered message');
+  const body = JSON.parse(h.fixtures.get('dev-b')!.open(Buffer.from(message.ciphertext, 'base64')).toString());
+  assert.equal(body.text, '前中后');
+  assert.deepEqual(body.inline_media.map((entry: { offset: number; attachment: { id: string } }) => [entry.offset, entry.attachment.id]), [[1, ids[0]], [2, ids[1]]]);
+  assert.equal((await send('retry', placements)).duplicate, true);
+  assert.equal((await send('changed', [{ ...placements[0]!, offset: 0 }, placements[1]!])).code, 'duplicate_conflict');
+});
+
+test('a recall is published as an anchored system row that both sides receive', async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  const a = await Client.open(h.url);
+  const b = await Client.open(h.url);
+  t.after(() => { a.close(); b.close(); });
+  await a.auth('token-a', 'dev-a');
+  await b.auth('token-b', 'dev-b');
+  const cipher = (payload: object) => a.seal(h.fixtures.get('dev-a')!, Buffer.from(JSON.stringify(payload))).toString('base64');
+  const content = (device: string, blob: string) => JSON.parse(h.fixtures.get(device)!.open(Buffer.from(blob, 'base64')).toString('utf8'));
+  for (const [index, text] of ['first', 'middle', 'last'].entries()) {
+    a.send({ type: 'message.send', request_id: 'r' + index, client_msg_id: 'c' + index, conversation_id: 'conv-1', chat_type: 'cloud',
+      ciphertext: cipher({ text }) });
+    await a.next(frame => frame.type === 'message.ack' && frame.client_msg_id === 'c' + index, 'ack ' + index);
+  }
+  const target = 2;
+  a.send({ type: 'message.recall', request_id: 'recall-middle', conversation_id: 'conv-1', seq: target,
+    ciphertext: cipher({ action: 'recall', conversation_id: 'conv-1', seq: target }) });
+  assert.equal((await a.next(frame => frame.request_id === 'recall-middle', 'recall ack')).type, 'message.recall.ack');
+  for (const [client, device] of [[a, 'dev-a'], [b, 'dev-b']] as const) {
+    const event = await client.next(frame => frame.type === 'message.new'
+      && content(device, frame.message.ciphertext).system?.target_seq === target, 'anchored recall');
+    assert.equal(event.message.anchor_seq, target);
+    assert.ok(event.message.seq > target);
+    assert.equal(content(device, event.message.ciphertext).system.kind, 'recall');
+  }
+  // 两种仓储的页内顺序都是升序：撤回行的投递顺序仍在末尾，锚点把它放回原消息旁边。
+  const page = await h.store.history('conv-1', { limit: 10, order: 'descending' });
+  assert.deepEqual(page.map(row => row.seq), [1, 2, 3, 4]);
+  assert.equal(page.find(row => row.seq === target)?.content?.is_recalled, true);
+  assert.equal(page.at(-1)?.anchorSeq, target);
+  const offline = await Client.open(h.url);
+  t.after(() => offline.close());
+  await offline.auth('token-b', 'dev-b2');
+  offline.send({ type: 'sync.request', request_id: 'anchored-sync', cursors: [] });
+  const sync = await offline.next(frame => frame.type === 'sync.response', 'anchored sync');
+  assert.equal(sync.messages.find((message: { seq: number }) => message.seq === 4).anchor_seq, target);
+});
+
 test('failed non-friend send emits a private system message without informing the peer', async (t) => {
   const h = await harness();
   t.after(() => h.close());

@@ -3,7 +3,7 @@
  * Stored messages carry plaintext bodies; sealing for a device happens at the edge.
  */
 import type { MessageHeader } from './crypto.ts';
-import type { ChatType, ConversationState, MessageContent, SystemMessage } from './protocol.ts';
+import { placedImages, type ChatType, type ConversationState, type MediaPlacement, type MessageContent, type SystemMessage } from './protocol.ts';
 
 export interface AppendInput {
   conversationId: string;
@@ -13,8 +13,20 @@ export interface AppendInput {
   chatType: ChatType;
   body: string;
   mediaId?: string;
+  inlineMedia?: MediaPlacement[];
   replySeq?: number;
   now: number;
+}
+
+export function requestedImages(input: AppendInput): readonly MediaPlacement[] {
+  return input.inlineMedia ?? (input.mediaId ? [{ media_id: input.mediaId, offset: 0 }] : []);
+}
+
+export function matchesRequestedImages(input: AppendInput, content: MessageContent): boolean {
+  const requested = requestedImages(input);
+  const stored = placedImages(content);
+  return stored.length === requested.length && stored.every((image, index) =>
+    image.attachment.id === requested[index]?.media_id && image.offset === requested[index]?.offset);
 }
 
 export interface AppendResult {

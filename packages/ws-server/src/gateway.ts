@@ -298,6 +298,7 @@ export class ChatGateway {
         senderDeviceId: session.deviceId, clientMsgId: frame.client_msg_id,
         chatType: 'cloud', body: decoded.text, now: this.now(),
         ...(decoded.media_id ? { mediaId: decoded.media_id } : {}),
+        ...(decoded.inline_media ? { inlineMedia: decoded.inline_media } : {}),
         ...(decoded.reply_to ? { replySeq: decoded.reply_to.reply_to_msg_id } : {}),
       });
     } catch (error) {

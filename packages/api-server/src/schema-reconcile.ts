@@ -121,6 +121,17 @@ export function planSchema(client: DatabaseClient, tables: readonly TableDefinit
   return { actions, blockers };
 }
 
+/**
+ * Extension columns whose absence only costs the feature they carry: text, media and
+ * recall keep running, and the affected rows degrade to their own timeline slot.
+ */
+export const deferredMessageColumns = ['anchor_seq'] as const;
+
+export function isDeferredMessageColumn(action: SchemaAction): boolean {
+  return action.table === 'messages' && deferredMessageColumns.some(column =>
+    action.sql.startsWith('ALTER TABLE ' + quote('mysql', 'messages') + ' ADD COLUMN ' + quote('mysql', column) + ' '));
+}
+
 export function isPendingChatMessageExtension(action: SchemaAction): boolean {
   if (action.table === 'media_objects') return action.sql.startsWith('CREATE TABLE IF NOT EXISTS ');
   if (action.table !== 'messages') return false;

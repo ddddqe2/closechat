@@ -5,7 +5,6 @@
 import { readFileSync } from 'node:fs';
 import { secretsFile, signingKeyFile } from './local-paths.ts';
 import { once } from 'node:events';
-import { messageContent, type StoredMessage } from '@closechat/shared/chat-store';
 import { ChatImages } from './media/images.ts';
 import { createMediaStorage } from './media/storage.ts';
 import { mysqlPool, resolveDatabaseTargets } from './database.ts';
@@ -13,7 +12,7 @@ import { loadEnvironment } from './config.ts';
 import { API_BASE_PATH, EP } from '@closechat/shared/endpoints';
 import { databaseSchema } from './schema.ts';
 import { readMySqlSchema } from './schema-cli.ts';
-import { isPendingChatMessageExtension, planSchema } from './schema-reconcile.ts';
+import { isDeferredMessageColumn, isPendingChatMessageExtension, planSchema } from './schema-reconcile.ts';
 import { ChatGateway } from '@closechat/ws-server/src/gateway.ts';
 import { AdmissionLimiter, createAdmissionRedis } from './rate-limit.ts';
 import { createChatIngress } from './http.ts';
@@ -29,9 +28,6 @@ import { workspaceRoot } from './config.ts';
 import { log } from './log.ts';
 import { join } from 'node:path';
 import { originFor, hostForUrl, readListenerConfig, readRequiredEnv } from './listener.ts';
-
-const sealForWire = (store: MySqlChatStore, deviceId: string, message: StoredMessage): Promise<string> =>
-  store.sealForDevice(deviceId, Buffer.from(JSON.stringify(messageContent(message)), 'utf8'));
 
 async function main(): Promise<void> {
   loadEnvironment();
@@ -78,15 +74,10 @@ async function main(): Promise<void> {
       renameLimit: (accountId, consume) => limiter.usernameChange(accountId, consume),
       presence: accountIds => presence.statusOfMany(accountIds),
       events: { toAccount: (accountId, frame) => gateway.emit(accountId, frame), publishMessage: message => gateway.publishCommitted(message).catch(() => { log('ws', '系统消息已入队，等待设备同步'); }) },
-      history: (messages, deviceId) => Promise.all(messages.map(async message => ({
-        seq: message.seq,
-        ciphertext: await sealForWire(store, deviceId, message),
-        sender: message.sender_account_id,
-        at: message.created_at,
-        ...(message.anchorSeq === undefined ? {} : { anchor_seq: message.anchorSeq }),
-      }))),
+      history: (messages, deviceId) => store.sealHistoryForDevice(messages, deviceId),
     };
   let mediaReady = false;
+  let anchorReady = false;
   const ingress = createChatIngress({
     pool: business, registrationLimiter: limiter, sessions, sessionPorts: store,
     verifyCredentials,
@@ -154,11 +145,15 @@ async function main(): Promise<void> {
         const info = (rows as Array<{ name: string; version: string }>)[0];
         if (!info || info.name !== target.name) throw new Error('Unexpected database for ' + role);
         const plan = planSchema('mysql', databaseSchema[role], await readMySqlSchema(connection, target.name));
-        const pendingExtension = role === 'business' && plan.actions.length > 0 && plan.actions.every(isPendingChatMessageExtension);
+        // 允许的待补结构只有两类：已知的消息扩展列，以及可以降级运行的单功能列。
+        const pendingExtension = role === 'business' && plan.actions.length > 0
+          && plan.actions.every(action => isPendingChatMessageExtension(action) || isDeferredMessageColumn(action));
         if (plan.blockers.length || (plan.actions.length && !pendingExtension)) throw new Error('Database schema requires review: ' + role + ' · run pnpm db:plan');
         if (role === 'business') {
-          mediaReady = !pendingExtension;
+          mediaReady = !plan.actions.length || plan.actions.every(isDeferredMessageColumn);
+          anchorReady = mediaReady && !plan.actions.some(isDeferredMessageColumn);
           store.setMessageExtensionReady(mediaReady);
+          store.setMessageAnchorReady(anchorReady);
         }
         checked.push(role + '=' + info.name + '@' + target.host + ':' + target.port);
         schemaVersion = info.version;
@@ -166,7 +161,8 @@ async function main(): Promise<void> {
         connection.release();
       }
     }
-    log('db', mediaReady ? '← 结构一致' : '旧版消息结构可用，新增功能待 pnpm db:plan 与 db:sync', { target: checked.join(' · '), version: schemaVersion });
+    log('db', mediaReady ? (anchorReady ? '← 结构一致' : '← 媒体可用，系统消息位置待 db:sync') : '旧版消息结构可用，新增功能待 pnpm db:plan 与 db:sync',
+      { target: checked.join(' · '), version: schemaVersion });
     await redis.connect();
     await redis.ping();
     if (mediaReady) await media.start();

@@ -21,6 +21,7 @@ export type SystemMessage =
 export interface MessageContent {
   text: string;
   attachment?: ImageAttachment;
+  inline_media?: Array<{ offset: number; attachment: ImageAttachment }>;
   reply_to?: MessageReplyHeader;
   reply_recalled?: boolean;
   is_recalled?: boolean;
@@ -30,17 +31,43 @@ export interface MessageContent {
 export interface SendMessageBody {
   text: string;
   media_id?: string;
+  inline_media?: MediaPlacement[];
   reply_to?: { reply_to_msg_id: number };
+}
+
+export interface MediaPlacement { media_id: string; offset: number }
+
+export const MAX_MESSAGE_IMAGES = 6;
+export const MAX_MESSAGE_TEXT = 8000;
+const validMediaId = (id: unknown): id is string => typeof id === 'string'
+  && /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id);
+
+export function placedImages(content: MessageContent): NonNullable<MessageContent['inline_media']> {
+  return content.inline_media ?? (content.attachment ? [{ offset: 0, attachment: content.attachment }] : []);
 }
 
 export function parseSendMessageBody(value: unknown): SendMessageBody | null {
   if (!value || typeof value !== 'object') return null;
   const body = value as Partial<SendMessageBody>;
-  if (typeof body.text !== 'string' || body.text.length > 8000) return null;
-  if (body.media_id !== undefined && (typeof body.media_id !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(body.media_id))) return null;
-  if (!body.text.trim() && !body.media_id) return null;
+  if (typeof body.text !== 'string' || body.text.length > MAX_MESSAGE_TEXT) return null;
+  if (body.media_id !== undefined && !validMediaId(body.media_id)) return null;
+  let placements: MediaPlacement[] | undefined;
+  if (body.inline_media !== undefined) {
+    if (body.media_id || !Array.isArray(body.inline_media) || !body.inline_media.length || body.inline_media.length > MAX_MESSAGE_IMAGES) return null;
+    placements = [];
+    const seen = new Set<string>();
+    for (const item of body.inline_media) {
+      if (!item || !validMediaId(item.media_id) || seen.has(item.media_id) || !Number.isSafeInteger(item.offset)
+          || item.offset < (placements.at(-1)?.offset ?? 0) || item.offset > body.text.length) return null;
+      const next = body.text.charCodeAt(item.offset);
+      if (next >= 0xdc00 && next <= 0xdfff) return null;
+      seen.add(item.media_id);
+      placements.push({ media_id: item.media_id, offset: item.offset });
+    }
+  }
+  if (!body.text.trim() && !body.media_id && !placements) return null;
   if (body.reply_to !== undefined && (!body.reply_to || !validMessageSequence(body.reply_to.reply_to_msg_id))) return null;
-  return { text: body.text, ...(body.media_id ? { media_id: body.media_id } : {}),
+  return { text: body.text, ...(body.media_id ? { media_id: body.media_id } : {}), ...(placements ? { inline_media: placements } : {}),
     ...(body.reply_to ? { reply_to: { reply_to_msg_id: body.reply_to.reply_to_msg_id } } : {}) };
 }
 
@@ -52,7 +79,7 @@ export function messageSummary(content: MessageContent): string {
   if (content.system?.kind === 'recall' || content.is_recalled) return '撤回了一条消息';
   if (content.system?.kind === 'friend_added') return '你们已成为好友';
   if (content.system?.kind === 'not_friends') return '请先添加对方为好友';
-  const text = (content.attachment ? '[图片] ' : '') + content.text;
+  const text = (placedImages(content).length ? '[图片] ' : '') + content.text;
   return text.trimEnd();
 }
 
