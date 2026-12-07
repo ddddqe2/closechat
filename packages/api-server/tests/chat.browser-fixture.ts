@@ -126,6 +126,26 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await bad.close();
 
   const [desktop, mobile] = await Promise.all([login(sender, 960), login(receiver, 320)]);
+  async function waitForWidth(measure: () => Promise<number | null>, expected: number, label: string): Promise<void> {
+    let actual = Number.NaN;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      actual = (await measure()) ?? Number.NaN;
+      if (Math.abs(actual - expected) < 1) return;
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    throw new Error(label + ': expected ' + expected + 'px, measured ' + actual + 'px');
+  }
+  async function waitForNumber(measure: () => Promise<number>, done: (value: number) => boolean, label: string): Promise<number> {
+    let value = Number.NaN;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      value = await measure();
+      if (done(value)) return value;
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    throw new Error(label + ': settled at ' + value);
+  }
+  const paneWidth = async () => (await conversationsPane.boundingBox())?.width ?? null;
+  const sidebarWidth = async () => (await sidebar.boundingBox())?.width ?? null;
   const fold = desktop.getByRole('button', { name: '展开侧栏' });
   const theme = desktop.getByRole('button', { name: '切换主题' });
   const conversationsPane = desktop.getByRole('region', { name: '会话列表' });
@@ -133,7 +153,7 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   const splitHeight = desktop.getByRole('separator', { name: '调整发送区域高度' });
   await fold.waitFor();
   const sidebar = desktop.getByRole('complementary', { name: '导航侧栏' });
-  assert.ok(Math.abs((await sidebar.boundingBox())!.width - 62) < 1);
+  await waitForWidth(sidebarWidth, 62, 'collapsed navigation width');
   const navigationLinks = sidebar.getByRole('navigation', { name: '主导航' }).getByRole('link');
   const scale = await navigationLinks.evaluateAll(links => links.map(link => {
     const icon = link.querySelector('svg');
@@ -146,11 +166,9 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   assert.ok(scale.every(size => size.length === 2 && size.every(value => Math.abs(value - 1.2) < 0.02)),
     `navigation icon ratios: ${JSON.stringify(scale)}`);
   assert.equal(await theme.isVisible(), false);
-  assert.ok(Math.abs((await conversationsPane.boundingBox())!.width - 94) < 1);
-  await splitWidth.press('ArrowLeft');
-  await splitWidth.press('ArrowLeft');
-  await splitWidth.press('ArrowLeft');
-  assert.ok(Math.abs((await conversationsPane.boundingBox())!.width - 60) < 1);
+  await waitForWidth(paneWidth, 94, 'default conversation list width');
+  for (let step = 0; step < 5; step++) await splitWidth.press('ArrowLeft');
+  await waitForWidth(paneWidth, 60, 'minimum conversation list width');
   const widthHandle = (await splitWidth.boundingBox())!;
   const x = widthHandle.x + widthHandle.width / 2;
   const y = widthHandle.y + widthHandle.height / 2;
@@ -163,7 +181,7 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await splitHeight.press('ArrowUp');
   await fold.click();
   await theme.waitFor();
-  assert.ok(Math.abs((await sidebar.boundingBox())!.width - 260) < 1);
+  await waitForWidth(sidebarWidth, 260, 'expanded navigation width');
   assert.equal(await conversationsPane.isVisible(), true);
   const layoutKey = 'closechat.ui-layout.v1';
   const storedLayout = await desktop.evaluate(key => JSON.parse(localStorage.getItem(key) ?? 'null'), layoutKey);
@@ -171,7 +189,7 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await desktop.reload();
   await desktop.getByRole('button', { name: '折叠侧栏' }).waitFor();
   await splitHeight.waitFor();
-  assert.ok(Math.abs((await conversationsPane.boundingBox())!.width - 72) < 1);
+  await waitForWidth(paneWidth, 72, 'restored conversation list width');
   assert.equal(await splitHeight.getAttribute('aria-valuenow'), '148');
   await desktop.getByRole('button', { name: '账户菜单' }).click();
   await desktop.getByRole('menuitem', { name: '退出登录' }).click();
@@ -252,21 +270,24 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await desktop.mouse.down();
   await desktop.mouse.move(handle.x + handle.width / 2, handle.y - 72, { steps: 6 });
   await desktop.mouse.up();
-  const expandedPane = await desktop.locator('[data-chat-composer]').boundingBox();
+  await waitForNumber(async () => (await desktop.locator('[data-chat-composer]').boundingBox())?.height ?? 0,
+    height => height > originalPane.height + 60, 'divider drag grows the whole composer');
   const sendBox = await desktop.getByRole('button', { name: '发送', exact: true }).boundingBox();
   const editorBox = await editor.boundingBox();
-  assert.ok(expandedPane && expandedPane.height > originalPane.height + 60);
-  assert.ok(sendBox && editorBox && sendBox.x >= editorBox.x + editorBox.width);
+  assert.ok(sendBox && editorBox && sendBox.x >= editorBox.x + editorBox.width,
+    'send button stays right of the editor column');
   assert.equal(await mobile.getByRole('separator', { name: '调整发送区域高度' }).isVisible(), false);
 
   await editor.fill('浏览器图文夹具');
   await editor.press('Home');
   await desktop.locator('input[type=file]').setInputFiles({ name: 'wide.png', mimeType: 'image/png', buffer: fixture.image });
-  await desktop.route('**/api/v1/media/uploads/**', route => route.abort());
+  const endpoint = process.env.CLOSECHAT_TEST_S3_ENDPOINT;
+  // 直传和同源回退都要失败，失败提示才会出现；只断一条会被另一条悄悄补上。
+  const abortUpload = (url: URL) => url.href.includes('/api/v1/media/uploads/') || (endpoint !== undefined && url.origin === endpoint);
+  await desktop.route(abortUpload, route => route.abort());
   await desktop.getByRole('button', { name: '发送', exact: true }).click();
   await desktop.getByText('图片发送失败', { exact: true }).waitFor();
-  await desktop.unroute('**/api/v1/media/uploads/**');
-  const endpoint = process.env.CLOSECHAT_TEST_S3_ENDPOINT;
+  await desktop.unroute(abortUpload);
   const puts: Array<{ variant: string; status: number }> = [];
   let fallbackRequests = 0;
   const onUploadResponse = (response: import('playwright').Response) => {
@@ -304,12 +325,17 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   const viewer = mobile.getByRole('dialog', { name: '聊天图片' });
   const full = viewer.getByAltText('聊天图片大图');
   await full.evaluate(image => (image as HTMLImageElement).decode());
+  const aspect = async () => {
+    const box = await full.boundingBox();
+    return box && box.height ? box.width / box.height : Number.NaN;
+  };
   await viewer.getByRole('button', { name: '放大', exact: true }).click();
-  const zoomed = await full.boundingBox();
-  assert.ok(zoomed && Math.abs(zoomed.width / zoomed.height - 8) < 0.05);
+  await waitForNumber(async () => Math.abs((await aspect()) - 8),
+    distance => distance < 0.05, 'zoomed image keeps its aspect ratio');
+  const zoomedWidth = (await full.boundingBox())!.width;
   await viewer.getByRole('button', { name: '恢复适屏' }).click();
-  const fitted = await full.boundingBox();
-  assert.ok(fitted && fitted.width < zoomed.width);
+  await waitForNumber(async () => (await full.boundingBox())?.width ?? 0,
+    width => width < zoomedWidth, 'reset fits the image back inside the viewport');
   await mobile.keyboard.press('Escape');
   for (const width of [320, 600, 960]) {
     await mobile.setViewportSize({ width, height: 780 });
@@ -320,15 +346,16 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await own.getByRole('button', { name: '更多消息操作' }).click();
   await desktop.getByRole('menuitem', { name: '撤回' }).click();
   await caption.waitFor({ state: 'detached' });
-  await mobile.getByText('撤回了一条消息', { exact: false }).last().waitFor();
+  await list.getByText(/撤回了一条消息$/u).last().waitFor();
   await mobile.setViewportSize({ width: 320, height: 780 });
   const mobileInput = mobile.getByRole('textbox', { name: '输入消息' });
   const mobileSend = mobile.getByRole('button', { name: '发送', exact: true });
   const mobileUpload = mobile.getByRole('button', { name: '选择图片' });
-  const oneLine = await mobileInput.boundingBox();
-  const left = await mobileUpload.boundingBox();
-  const right = await mobileSend.boundingBox();
-  assert.ok(oneLine && left && right && Math.abs(oneLine.y - left.y) <= 1 && Math.abs(oneLine.y - right.y) <= 1);
+  const alignment = async () => {
+    const [line, left, right] = await Promise.all([mobileInput.boundingBox(), mobileUpload.boundingBox(), mobileSend.boundingBox()]);
+    return line && left && right ? Math.max(Math.abs(line.y - left.y), Math.abs(line.y - right.y)) : Number.NaN;
+  };
+  await waitForNumber(alignment, gap => gap <= 1, 'single-line composer keeps all three controls level');
   await mobile.locator('input[type=file]').setInputFiles({ name: 'phone.png', mimeType: 'image/png', buffer: fixture.image });
   async function assertDraftCrop(preview: ReturnType<Page['getByAltText']>) {
     const { ratio, fit, position } = await preview.evaluate(async image => {
