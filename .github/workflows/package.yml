@@ -43,6 +43,22 @@ jobs:
           test -f "release/closechat-$(node -p 'require("./package.json").version')-${{ matrix.platform }}.tar.gz" ||
           test -f "release/closechat-$(node -p 'require("./package.json").version')-${{ matrix.platform }}.zip"
 
+      - name: 归档只带编译产物
+        shell: bash
+        run: |
+          set -e
+          version=$(node -p "require('./package.json').version")
+          archive=$(ls release/closechat-$version-${{ matrix.platform }}.* | head -n1)
+          mkdir -p unpacked
+          case "$archive" in
+            *.zip) unzip -q "$archive" -d unpacked ;;
+            *) tar -xzf "$archive" -C unpacked ;;
+          esac
+          test -f unpacked/packages/api-server/dist/server.js
+          test -f unpacked/packages/api-server/dist/admin-server.js
+          test -f unpacked/start.sh
+          if [ -d unpacked/packages/api-server/src ]; then echo "归档不得包含服务端源码"; exit 1; fi
+          node --check unpacked/packages/api-server/dist/server.js
       - uses: actions/upload-artifact@v4
         with:
           name: closechat-${{ matrix.platform }}

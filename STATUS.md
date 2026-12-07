@@ -2,6 +2,16 @@
 
 最新一轮写在最前，往下是更早的轮次，判据以最新一轮的证据为准。
 
+## 2026-12-08 CI 重复打包任务与集成卡死
+
+**多出来的任务是我加的。** 仓库本来就有 `package.yml`，按 linux/macos/windows 三平台各出一份归档；我在 `ci.yml` 里又加了一个 `package` 任务，于是流水线出现两条打包线。已删除 `ci.yml` 里的重复任务，把“归档只带编译产物”的断言移到 `package.yml` 的 archive 步骤里（解包后校验 `dist/server.js`、`dist/admin-server.js`、`start.sh`，且不得含 `packages/api-server/src/`，再对产物跑 `node --check`）。
+
+**卡死不是新构建本身，是集成用例没有上限。** `test:integration` 脚本原先没有 `--test-timeout`，Node 测试默认不超时，夹具最后一段任何一次等待不返回就会永远挂着。现在脚本固定 `--test-timeout=300000`，最后一段的每个等待单独给 20 秒上限，卡住会变成一条带位置的失败而不是整条流水线悬停。
+
+同时修掉两处让等待不返回的真实原因。其一，未读角标断言把接收端留在会话列表并改成 960px，后续步骤依赖它仍在会话里；现在断言结束后恢复 320px 并重新进入会话。其二，图片失败路径只断了同源上传和测试端点，直传落在别的对象存储域名时请求会成功，提示永远不出现；改为凡是离开应用源的 PUT 一并断掉，失败用例不再受存储环境影响。
+
+验证：本机隔离集成 3/3 通过（约 36 秒），包含未读几何断言与图片失败路径；`ci.yml` 现在只有 check / frontend / integration 三个任务，打包统一由 `package.yml` 负责。
+
 ## 2026-12-08 会话未读角标被窄轨道挤掉
 
 **没有删除功能，是布局挤坏。** 未读数据一直在：`conversationFor` 计算 `unread`，`markRead` 推进已读位，消息与已读都会推 `conversation.update`，网关用例“read position advances unread counts”一直通过。角标代码同样在：导航 `item.badge`、会话行 `conversation.unread > 0`。

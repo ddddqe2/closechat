@@ -445,9 +445,12 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await desktop.locator('input[type=file]').setInputFiles({ name: 'wide.png', mimeType: 'image/png', buffer: fixture.image });
   const endpoint = process.env.CLOSECHAT_TEST_S3_ENDPOINT;
   // 直传和同源回退都要失败，失败提示才会出现；只断一条会被另一条悄悄补上。
-  const abortUpload = (url: URL) => url.href.includes('/api/v1/media/uploads/') || (endpoint !== undefined && url.origin === endpoint);
+  // 直传可能落在任意对象存储域名，不只测试端点；凡是离开应用源的 PUT 一并断掉。
+  const abortUpload = (url: URL) => url.href.includes('/api/v1/media/uploads/') || !url.href.startsWith(base);
   await desktop.route(abortUpload, route => route.abort());
-  await desktop.getByRole('button', { name: '发送', exact: true }).click();
+  const sendButton = desktop.getByRole('button', { name: '发送', exact: true });
+  await waitForNumber(async () => Number(await sendButton.isEnabled()), value => value === 1, 'send button enables after attaching an image');
+  await sendButton.click();
   await desktop.getByText('图片发送失败', { exact: true }).waitFor();
   await desktop.unroute(abortUpload);
   const puts: Array<{ variant: string; status: number }> = [];
@@ -696,8 +699,11 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
       await mobile.setViewportSize({ width, height: 780 });
       await mobile.screenshot({ path: '.local/unread-' + width + '.png' });
     }
-    await mobile.setViewportSize({ width: 960, height: 780 });
   }
+  // 还原接收端状态：回到窄屏并重新进入会话，后续步骤不依赖这里留下的页面。
+  await mobile.setViewportSize({ width: 320, height: 780 });
+  await unreadRow.getByText(sender.name, { exact: true }).click();
+  await mobile.getByRole('textbox', { name: '输入消息' }).waitFor();
 
   await fixture.pool.execute(
     "UPDATE friends SET status = 'removed' WHERE (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?)) OR (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?))",
@@ -717,17 +723,18 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   const thirdTab = await browserContext.newPage();
   await Promise.all([secondTab.goto(route), thirdTab.goto(route)]);
   for (const page of [secondTab, thirdTab]) {
-    await page.getByRole('textbox', { name: '输入消息' }).waitFor();
-    await page.getByText('你们已不是好友，历史消息仍然保留。', { exact: true }).waitFor();
+    page.setDefaultTimeout(20_000);
+    await page.getByRole('textbox', { name: '输入消息' }).waitFor({ timeout: 20_000 });
+    await page.getByText('你们已不是好友，历史消息仍然保留。', { exact: true }).waitFor({ timeout: 20_000 });
   }
   assert.equal(socketStarts.get(sender.id), count, 'joining tabs do not authenticate another physical connection');
   await desktop.close();
   await thirdTab.reload();
-  await thirdTab.getByRole('textbox', { name: '输入消息' }).waitFor();
+  await thirdTab.getByRole('textbox', { name: '输入消息' }).waitFor({ timeout: 20_000 });
   assert.equal(socketStarts.get(sender.id), count, 'closing the first tab leaves the shared socket alive');
   await secondTab.getByRole('button', { name: '账户菜单' }).click();
   await secondTab.getByRole('menuitem', { name: '退出登录' }).click();
   await secondTab.getByRole('dialog', { name: '退出登录' }).getByRole('button', { name: '退出', exact: true }).click();
-  await Promise.all([secondTab.waitForURL('**/login'), thirdTab.waitForURL('**/login')]);
+  await Promise.all([secondTab.waitForURL('**/login', { timeout: 20_000 }), thirdTab.waitForURL('**/login', { timeout: 20_000 })]);
   assert.deepEqual(pageErrors, [], 'browser runtime errors');
 }
