@@ -26,8 +26,11 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   const { pool, store, sessions, limiter, media, conversationId, users } = fixture;
   const [sender, receiver] = users;
   const password = 'fixture chat login only';
-  // 每步留一行，卡住时能直接看出停在哪里。
-  const mark = (label: string) => console.log('[fixture] ' + label);
+  // 每步一行，带序号与累计耗时：卡住时最后一行就是停点，且能看出停了多久。
+  const startedAt = Date.now();
+  let step = 0;
+  const mark = (label: string) => console.log('[fixture] ' + String(++step).padStart(2, '0') + ' ' + label
+    + ' (+' + ((Date.now() - startedAt) / 1000).toFixed(1) + 's)');
   const baseline = await store.conversationFor(sender.id, conversationId);
   assert.ok(baseline);
   assert.ok(baseline.last_seq < 128);
@@ -124,7 +127,7 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   t.after(() => browser.close());
 
   const submitLogin = async (page: Page, username: string, credential: string): Promise<void> => {
-    page.setDefaultTimeout(15_000);
+    page.setDefaultTimeout(10_000);
     await page.goto(base + '/login');
     const form = page.locator('form');
     // Fluent renders the required marker inside the label used by getByLabel.
@@ -160,14 +163,20 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
     }
     throw new Error(label + ': expected ' + expected + 'px, measured ' + actual + 'px');
   }
-  async function waitForNumber(measure: () => Promise<number>, done: (value: number) => boolean, label: string): Promise<number> {
+  async function waitForNumber(measure: () => Promise<number>, done: (value: number) => boolean, label: string,
+    budgetMs = 12_000): Promise<number> {
+    const deadline = Date.now() + budgetMs;
     let value = Number.NaN;
-    for (let attempt = 0; attempt < 100; attempt++) {
+    let attempts = 0;
+    while (Date.now() < deadline) {
       value = await measure();
+      attempts++;
       if (done(value)) return value;
       await new Promise(resolve => setTimeout(resolve, 40));
     }
-    throw new Error(label + ': settled at ' + value);
+    // The measured value and the budget go into the failure: no guessing, no waiting for
+    // the whole suite timeout just to learn one number.
+    throw new Error(label + ': settled at ' + value + ' after ' + attempts + ' samples in ' + budgetMs + 'ms');
   }
   mark('shared worker forwards sends and incoming messages to another tab');
   const sibling = await desktop.context().newPage();
@@ -673,6 +682,9 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   mark('unread badges');
   await mobile.setViewportSize({ width: 320, height: 780 });
   await mobile.getByRole('button', { name: '返回' }).click();
+  // The list is always mounted; wait for the chat panel itself to go away, otherwise a
+  // message sent in this window is read by the still-mounted timeline and never counts.
+  await mobile.getByRole('textbox', { name: '输入消息' }).waitFor({ state: 'detached' });
   await mobile.getByRole('region', { name: '会话列表' }).waitFor();
   await mobile.setViewportSize({ width: 960, height: 780 });
   for (const text of ['未读一', '未读二', '未读三']) {
