@@ -6,6 +6,10 @@
 
 不待见我的人也不会用我的东西（压扁）
 
+<p align="center">
+  <img src="assets/shot.png" alt="CloseChat" />
+</p>
+
 ## 目录
 
 ```text
