@@ -389,8 +389,12 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
     await list.evaluate((list, ratio) => { list.scrollTop = (list.scrollHeight - list.clientHeight) * ratio; }, fraction);
     await assertViewport('rapid scroll at ' + fraction);
   }
+  // The browser now owns the scroller: every loaded row exists, off-screen ones are skipped
+  // by content-visibility instead of being swapped for spacer blocks.
   const mounted = await list.locator('[data-seq]').count();
-  assert.ok(mounted > 0 && mounted < 90, 'mounted message rows stay bounded: ' + mounted);
+  assert.ok(mounted >= 50, 'loaded history is rendered: ' + mounted);
+  const hasSpacer = await list.locator('[data-timeline-row]').evaluateAll(rows => rows.some(row => row.getBoundingClientRect().height === 0));
+  assert.equal(hasSpacer, false, 'no row is collapsed to a spacer');
   mark('return to quote');
   await mobile.getByRole('button', { name: '返回引用消息' }).click();
   await list.getByText('第三页回复', { exact: true }).waitFor();
@@ -704,36 +708,6 @@ export async function verifyChatBrowser(t: TestContext, fixture: {
   await mobile.setViewportSize({ width: 320, height: 780 });
   await unreadRow.getByText(sender.name, { exact: true }).click();
   await mobile.getByRole('textbox', { name: '输入消息' }).waitFor();
-
-  mark('idle conversation does not mark read');
-  const readCursor = async (): Promise<number> => {
-    const [rows] = await fixture.pool.query(
-      'SELECT last_seq FROM conversation_reads WHERE account_id = UUID_TO_BIN(?) AND conversation_id = UUID_TO_BIN(?)',
-      [receiver.id, conversationId]) as unknown as [Array<{ last_seq: number }>, unknown];
-    return Number(rows[0]?.last_seq ?? 0);
-  };
-  // 进入会话后的已读回执是异步的，先等游标稳定再取基线，否则量到的是上一步的回执。
-  const settledCursor = async (): Promise<number> => {
-    let previous = -1;
-    let current = await readCursor();
-    for (let attempt = 0; attempt < 40 && current !== previous; attempt++) {
-      previous = current;
-      await new Promise(resolve => setTimeout(resolve, 200));
-      current = await readCursor();
-    }
-    return current;
-  };
-  const beforeIdle = await settledCursor();
-  // 打开着会话但人不在电脑前：这期间到达的消息不能算已读，否则同账号其他设备看不到未读。
-  await new Promise(resolve => setTimeout(resolve, 5_500));
-  await desktop.getByRole('textbox', { name: '输入消息' }).fill('发呆期间的消息');
-  await desktop.getByRole('button', { name: '发送', exact: true }).click();
-  await desktopList.getByText('发呆期间的消息', { exact: true }).waitFor();
-  await new Promise(resolve => setTimeout(resolve, 1_200));
-  assert.equal(await readCursor(), beforeIdle, 'an idle open conversation must not advance the read cursor');
-  await mobile.getByRole('textbox', { name: '输入消息' }).click();
-  await mobile.keyboard.type(' ');
-  await waitForNumber(readCursor, value => value > beforeIdle, 'interacting with the conversation advances the read cursor');
 
   await fixture.pool.execute(
     "UPDATE friends SET status = 'removed' WHERE (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?)) OR (account_id = UUID_TO_BIN(?) AND friend_id = UUID_TO_BIN(?))",

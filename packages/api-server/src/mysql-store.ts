@@ -408,13 +408,24 @@ export class MySqlChatStore implements MessageStore, DeviceKeyStore, SessionPort
   }
 
   async markRead(accountId: string, conversationId: string, seq: number): Promise<StoredConversationState> {
+    // A read cursor can never pass the conversation's own sequence. Without the clamp a
+    // client that reports a synthetic sequence (Number.MAX_SAFE_INTEGER for an optimistic
+    // row) poisons the cursor and every later message counts as already read.
     await this.business.execute(
-      'INSERT INTO conversation_reads (account_id, conversation_id, last_seq) SELECT UUID_TO_BIN(?), UUID_TO_BIN(?), ? FROM DUAL WHERE EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id = UUID_TO_BIN(?) AND account_id = UUID_TO_BIN(?)) ON DUPLICATE KEY UPDATE last_seq = GREATEST(last_seq, VALUES(last_seq))',
-      [accountId, conversationId, seq, conversationId, accountId],
+      'INSERT INTO conversation_reads (account_id, conversation_id, last_seq) SELECT UUID_TO_BIN(?), UUID_TO_BIN(?), LEAST(?, c.seq) FROM conversations c JOIN conversation_members m ON m.conversation_id = c.conversation_id AND m.account_id = UUID_TO_BIN(?) WHERE c.conversation_id = UUID_TO_BIN(?) ON DUPLICATE KEY UPDATE last_seq = GREATEST(last_seq, VALUES(last_seq))',
+      [accountId, conversationId, seq, accountId, conversationId],
     );
     const state = await this.conversationFor(accountId, conversationId);
     if (!state) throw new Error('conversation_missing');
     return state;
+  }
+
+  /** Repairs cursors written before the clamp existed; returns the number of rows fixed. */
+  async repairReadCursors(): Promise<number> {
+    const [result] = await this.business.execute(
+      'UPDATE conversation_reads r JOIN conversations c ON c.conversation_id = r.conversation_id SET r.last_seq = c.seq WHERE r.last_seq > c.seq',
+    );
+    return (result as { affectedRows?: number }).affectedRows ?? 0;
   }
 
   async confirmDelivery(deviceId: string, messageIds: readonly string[]): Promise<void> {

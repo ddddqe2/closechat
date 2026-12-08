@@ -1,9 +1,8 @@
 /*
- * Renders the loaded history as a windowed list. Only the rows around the viewport are
- * mounted, so a conversation of several thousand messages costs the same as a few dozen
- * and typing never re-renders the timeline. Row heights are measured after mount and the
- * scroll offset is corrected from the measurement, which keeps prepending, recall and
- * late loads from shifting what the reader is looking at.
+ * Renders the loaded history and lets the browser own the scroller. Off-screen rows are
+ * skipped with content-visibility, so momentum, rubber banding and scroll anchoring stay
+ * native. Script moves the scroller for exactly two intents: pinning to the newest row and
+ * jumping to a quoted row.
  */
 import {
   Fragment, forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
@@ -21,16 +20,16 @@ import { AvatarView, EmptyState, ErrorState, LoadingState } from '../ui.tsx';
 import { formatClock, formatDayDivider, normalizeMessageEnding } from '../format.ts';
 import type { ChatTimeline, TimelineMessage } from './chat-timeline.ts';
 import { ImageFrame, ImageViewer } from './chat-images.tsx';
-import { buildDisplayRows, layoutRows, preserveTimelineOffset, rowSequence, visibleRows, type DisplayRow } from './timeline-rows.ts';
+import { buildDisplayRows, type DisplayRow } from './timeline-rows.ts';
 
 const useStyles = makeStyles({
   scroller: {
     // 滚动条常驻占位：宽度变化会让文字重新换行，行高跟着抖动，测出的高度就失去意义。
     scrollbarGutter: 'stable', flexGrow: 1, overflowY: 'auto', minHeight: 0, padding: '0 16px',
-    overflowAnchor: 'none', position: 'relative',
-    // 纵向手势交给浏览器原生处理，避免页面回弹与横向手势争抢。
-    touchAction: 'pan-y', overscrollBehaviorY: 'contain',
+    position: 'relative',
   },
+  // Rows keep their real height: placeholder heights would make scrollHeight wrong and
+  // break the browser's own scroll anchoring, which is what caused the iOS rubber band snap.
   measuredRow: { display: 'flex', flexDirection: 'column', paddingBottom: '8px' },
   spacer: { flexShrink: 0 },
   divider: { display: 'flex', justifyContent: 'center', margin: '8px 0 4px' },
@@ -227,17 +226,11 @@ export const MessageListView = forwardRef<MessageListHandle, MessageListViewProp
   const styles = useStyles();
   const toast = useAppToast();
   const container = useRef<HTMLDivElement>(null);
-  const heights = useRef(new Map<string, number>());
-  const [heightVersion, setHeightVersion] = useState(0);
-  const [viewport, setViewport] = useState({ top: 0, height: 0 });
-  const [target, setTarget] = useState<number>();
+    const [target, setTarget] = useState<number>();
   const [highlight, setHighlight] = useState<number>();
   const [viewer, setViewer] = useState<{ id: string; seq: number; open: boolean }>();
   const focusedTarget = useRef<number>();
-  const measuredWidth = useRef(0);
   const lastScrollTop = useRef(0);
-  const topRef = useRef(0);
-  const frame = useRef(0);
   const glowTimer = useRef(0);
   const timelineRef = useRef(timeline);
   timelineRef.current = timeline;
@@ -249,24 +242,6 @@ export const MessageListView = forwardRef<MessageListHandle, MessageListViewProp
       key: 'edge:' + (timeline.hasOlder ? 'older' : 'start'), at: body[0]!.at, day: 0 };
     return [edge, ...body];
   }, [timeline.hasOlder, timeline.messages]);
-  const layout = useMemo(() => layoutRows(rows, heights.current), [heightVersion, rows]);
-  const committed = useRef<{ rows: typeof rows; layout: typeof layout }>();
-  const previous = committed.current;
-  const targetIndex = target === undefined ? -1 : rows.findIndex(row => rowSequence(row) === target);
-  let top = viewport.top;
-  if (targetIndex >= 0) {
-    top = layout.offsets[targetIndex]! - Math.max(0, (viewport.height - layout.heights[targetIndex]!) / 2);
-  } else if (timeline.following && !timeline.hasNewer) {
-    top = layout.total - viewport.height;
-  } else if (previous && previous.layout !== layout) {
-    top = preserveTimelineOffset(previous, rows, layout, top);
-  }
-  top = Math.max(0, Math.min(top, layout.total - viewport.height));
-  // 渲染时把目标位置放进 ref，写入只在行/布局变化时发生；滚动本身不触发回写。
-  topRef.current = top;
-  const slice = visibleRows(layout, top, viewport.height);
-  const visible = rows.slice(slice.start, slice.end);
-
   const jumpTo = useCallback((seq: number) => {
     focusedTarget.current = undefined;
     setTarget(seq);
@@ -282,93 +257,56 @@ export const MessageListView = forwardRef<MessageListHandle, MessageListViewProp
     },
   }), [jumpTo]);
 
-  const readViewport = useCallback((element: HTMLElement) => {
-    const top = element.scrollTop;
-    const height = element.clientHeight;
-    setViewport(previous => previous.top === top && previous.height === height ? previous : { top, height });
-  }, []);
-
   function scrolled(): void {
     const element = container.current;
     if (!element) return;
     const movement = element.scrollTop - lastScrollTop.current;
     lastScrollTop.current = element.scrollTop;
     if (movement !== 0) timeline.scroll(element, movement);
-    // 触控惯性期间每帧都 setState 会让 React 反复重渲染；合并到下一帧提交一次。
-    if (frame.current) return;
-    frame.current = requestAnimationFrame(() => {
-      frame.current = 0;
-      const node = container.current;
-      if (node) readViewport(node);
-    });
   }
 
+  // One compensation per prepend: when older rows arrive while the reader sits at the top,
+  // add exactly the height they inserted. This is a single write, never a per-frame loop.
+  const beforeRows = useRef({ height: 0, count: 0 });
   useLayoutEffect(() => {
     const element = container.current;
     if (!element) return;
-    committed.current = { rows, layout };
-    // 只有行集合或行高变化才校正位置。滑动过程中读到的 top 会滞后一帧，
-    // 若拿它回写 scrollTop，iOS 的惯性会被逐帧拉回，表现为“滑不动”。
-    if (Math.abs(element.scrollTop - topRef.current) > 1) {
-      element.scrollTop = topRef.current;
+    const previous = beforeRows.current;
+    const grew = rows.length > previous.count;
+    if (grew && previous.count > 0 && element.scrollTop < 80) {
+      const inserted = element.scrollHeight - previous.height;
+      if (inserted > 0) element.scrollTop += inserted;
     }
-    lastScrollTop.current = element.scrollTop;
-    readViewport(element);
-  }, [layout, readViewport, rows]);
-
-  useLayoutEffect(() => {
-    const element = container.current;
-    if (!element) return;
-    const mounted = element.querySelectorAll<HTMLElement>('[data-timeline-row]');
-    const measure = () => {
-      let changed = false;
-      if (measuredWidth.current !== element.clientWidth) {
-        measuredWidth.current = element.clientWidth;
-        heights.current.clear();
-        changed = true;
-      }
-      for (const node of mounted) {
-        const key = node.dataset.timelineRow!;
-        const height = node.getBoundingClientRect().height;
-        if (height > 0 && heights.current.get(key) !== height) {
-          heights.current.set(key, height);
-          changed = true;
-        }
-      }
-      if (changed) setHeightVersion(version => version + 1);
-    };
-    measure();
-    const observer = new ResizeObserver(() => { measure(); readViewport(element); });
-    observer.observe(element);
-    for (const node of mounted) observer.observe(node);
-    return () => observer.disconnect();
-  }, [readViewport, rows, slice.start, slice.end]);
-
-  useEffect(() => {
-    const keys = new Set(rows.map(row => row.key));
-    for (const key of heights.current.keys()) if (!keys.has(key)) heights.current.delete(key);
+    beforeRows.current = { height: element.scrollHeight, count: rows.length };
   }, [rows]);
 
+  // Pinning is an explicit intent; the browser owns everything else, including momentum.
+  useLayoutEffect(() => {
+    const element = container.current;
+    if (!element || !timeline.following || timeline.hasNewer) return;
+    element.scrollTop = element.scrollHeight;
+    lastScrollTop.current = element.scrollTop;
+  }, [rows, timeline.following, timeline.hasNewer]);
+
+  // A jump is the only case that moves the scroller towards a row.
   useLayoutEffect(() => {
     if (target === undefined) return;
-    if (targetIndex < 0) {
+    const element = container.current;
+    const node = element?.querySelector<HTMLElement>('[data-seq="' + target + '"]');
+    if (!node) {
       if (timeline.pageError?.direction === 'around') setTarget(undefined);
       return;
     }
-    const node = container.current?.querySelector<HTMLElement>('[data-seq="' + target + '"]');
-    if (!node) return;
     if (focusedTarget.current !== target) {
       focusedTarget.current = target;
+      node.scrollIntoView({ block: 'center' });
       node.focus({ preventScroll: true });
       setHighlight(target);
       window.clearTimeout(glowTimer.current);
       glowTimer.current = window.setTimeout(() => setHighlight(undefined), 1500);
+      setTarget(undefined);
     }
-    // The next layout incorporates the target's measured height before releasing the jump.
-    if (heights.current.get(rows[targetIndex]!.key) === layout.heights[targetIndex]) setTarget(undefined);
-  }, [layout, rows, target, targetIndex, timeline.pageError]);
-
-  useEffect(() => () => window.clearTimeout(glowTimer.current), []);
+  }, [target, rows, timeline.pageError]);
 
   const callbacks = useMemo(() => ({
     retry: (message: TimelineMessage) => { if (message.command) timelineRef.current.send(message.command, message, message.clientMsgId); },
@@ -413,11 +351,9 @@ export const MessageListView = forwardRef<MessageListHandle, MessageListViewProp
       {timeline.phase === 'loading' ? <LoadingState label="正在加载历史" /> : null}
       {timeline.phase === 'error' ? <ErrorState message={timeline.problem || '历史消息加载失败'} onRetry={() => void timeline.load('latest')} /> : null}
       {empty ? <EmptyState title="发条消息开始聊天" description={conversation.is_friend ? '按 Enter 发送，Shift+Enter 换行' : '重新成为好友后才能发送'} /> : null}
-      {slice.top > 0 ? <div className={styles.spacer} style={{ height: slice.top }} aria-hidden /> : null}
-      {visible.map(row => <div key={row.key} className={styles.measuredRow} data-timeline-row={row.key}>
+      {rows.map(row => <div key={row.key} className={styles.measuredRow} data-timeline-row={row.key}>
         {renderRow(row)}
       </div>)}
-      {slice.bottom > 0 ? <div className={styles.spacer} style={{ height: slice.bottom }} aria-hidden /> : null}
     </div>
     {timeline.pageError ? <ErrorState message={timeline.pageError.message}
       onRetry={() => { const error = timeline.pageError!; if (error.direction === 'around') setTarget(error.seq); void timeline.load(error.direction, error.seq); }} /> : null}

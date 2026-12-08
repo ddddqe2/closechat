@@ -359,6 +359,17 @@ test('schema source is replayable and supports registration transactions', { ski
       const page = await readHistoryWindow(store, conversationId, { ...resolveHistoryQuery({}), viewerId: peer }, recalled.find(Boolean)!.seq, quote.stored.seq);
       assert.ok(page?.messages.find(row => row.seq === quote.stored.seq)?.content?.reply_recalled);
       assert.equal(page?.messages.find(row => row.seq === localMessage.stored.seq)?.content?.attachment, undefined);
+      // A synthetic read cursor used to poison the account: every later message counted as read.
+      await store.markRead(owner, conversationId, Number.MAX_SAFE_INTEGER);
+      const poisoned = await store.conversationFor(owner, conversationId);
+      assert.equal(poisoned?.unread, 0);
+      const afterPoison = await store.append({ conversationId, senderAccountId: peer, senderDeviceId: credentials.get(peer)!.deviceId,
+        clientMsgId: 'poison-check', chatType: 'cloud', body: 'after poison', now: Date.now() });
+      assert.ok(afterPoison.stored.seq > (poisoned?.last_seq ?? 0));
+      const healed = await store.conversationFor(owner, conversationId);
+      assert.ok((healed?.unread ?? 0) >= 1, 'a clamped read cursor still leaves later messages unread');
+      assert.equal(await store.repairReadCursors(), 0);
+
       const privateMessage = await store.appendSystem({ conversationId, senderAccountId: owner,
         senderDeviceId: credentials.get(owner)!.deviceId, now: Date.now(), system: { kind: 'not_friends' }, audienceAccountId: owner });
       assert.ok(privateMessage);

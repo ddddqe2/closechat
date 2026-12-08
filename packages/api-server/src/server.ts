@@ -49,6 +49,9 @@ async function main(): Promise<void> {
   const business = mysqlPool(targets[0]!);
   const keys = mysqlPool(targets[1]!);
   const store = new MySqlChatStore(business, keys, readRequiredEnv('CLOSECHAT_MESSAGE_KEY'), readRequiredEnv('CLOSECHAT_KEK_KEY'));
+  // Earlier builds could store an impossible read cursor; heal it before serving.
+  const repairedReads = await store.repairReadCursors().catch(() => 0);
+  if (repairedReads) log('db', '已修正越界的已读位', { rows: repairedReads });
   const sessions = new ChatSessions(readRequiredEnv('CLOSECHAT_JWT_SIGNING_KEY'), readRequiredEnv('CLOSECHAT_JWT_REFRESH_KEY'));
   const redis = createAdmissionRedis(readRequiredEnv('CLOSECHAT_REDIS_URL'));
   const limiter = new AdmissionLimiter(redis, readRequiredEnv('CLOSECHAT_RATE_LIMIT_HMAC_KEY'), readRequiredEnv('CLOSECHAT_REDIS_PREFIX'));
