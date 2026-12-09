@@ -53,7 +53,12 @@ async function main(): Promise<void> {
   const repairedReads = await store.repairReadCursors().catch(() => 0);
   if (repairedReads) log('db', '已修正越界的已读位', { rows: repairedReads });
   const sessions = new ChatSessions(readRequiredEnv('CLOSECHAT_JWT_SIGNING_KEY'), readRequiredEnv('CLOSECHAT_JWT_REFRESH_KEY'));
-  const redis = createAdmissionRedis(readRequiredEnv('CLOSECHAT_REDIS_URL'));
+  const redisUrl = readRequiredEnv('CLOSECHAT_REDIS_URL');
+  const redisHost = new URL(redisUrl).host;
+  const redis = createAdmissionRedis(redisUrl);
+  // Failure events are noise before the probe has finished; the probe decides how the process starts.
+  let redisJudged = false;
+  redis.on('error', () => { if (redisJudged) log('warn', 'Redis 连接中断，限速与在线状态按不可用处理'); });
   const limiter = new AdmissionLimiter(redis, readRequiredEnv('CLOSECHAT_RATE_LIMIT_HMAC_KEY'), readRequiredEnv('CLOSECHAT_REDIS_PREFIX'));
   const presence = new RedisPresence(redis, readRequiredEnv('CLOSECHAT_REDIS_PREFIX'));
   const verifyCredentials = await createCredentialVerifier(business);
@@ -177,10 +182,19 @@ async function main(): Promise<void> {
     }
     log('db', mediaReady ? (anchorReady ? '← 结构一致' : '← 媒体可用，系统消息位置待 db:sync') : '旧版消息结构可用，新增功能待 pnpm db:plan 与 db:sync',
       { target: checked.join(' · '), version: schemaVersion });
-    await redis.connect();
-    await redis.ping();
+    await redis.connect().then(() => redis.ping()).catch(async () => {
+      // 除了注册准入必须失败关闭，其余 Redis 用途都有明确降级：限速退回进程内计数，在线状态显示未知。
+      redis.disconnect();
+      limiter.degrade();
+      log('warn', 'Redis 不可用，已降级', {
+        address: redisHost,
+        scope: '限速退回本进程 · 在线状态未知', limit: '注册暂时返回 503',
+        hint: process.platform === 'win32' ? 'redis-server.exe --port 6379' : 'redis-server --port 6379',
+      });
+    });
+    redisJudged = true;
     if (mediaReady) await media.start();
-    log('redis', '← 连接正常', { address: new URL(readRequiredEnv('CLOSECHAT_REDIS_URL')).host });
+    if (limiter.currentMode === 'redis') log('redis', '← 连接正常', { address: redisHost });
     if (stopping) return;
     await once(ingress.listen(listenPort, host), 'listening');
     log('boot', '聊天 ↑', {

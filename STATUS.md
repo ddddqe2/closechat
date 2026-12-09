@@ -2,6 +2,27 @@
 
 最新一轮写在最前，往下是更早的轮次，判据以最新一轮的证据为准。
 
+## 2026-12-09 Redis 缺失时不再退出进程
+
+**现象。** `pnpm run dev` 在 Redis 未启动时两个入口都退出：`[error] 管理端启动失败 · reason=Connection is closed.` 与 `[error] startup failed · reason=Connection is closed.`，随后 `[dev] chat 意外退出（1）`。ioredis 的 `Unhandled error event` 每两秒刷一行。
+
+**根因。** `server.ts` 与 `admin-server.ts` 都在监听前 `await redis.connect()` 再 `await redis.ping()`，失败直接落到各自的 catch 并置退出码。Redis 在这套设计里只有三个用途：注册与登录的准入配额、资料查询与改名的配额、在线租约；消息、历史、媒体与鉴权都不依赖它。把它们当成启动硬依赖，等于让在线状态服务决定聊天能否启动。本机 `.env` 的 Redis 指向 `127.0.0.1:6379`，没有该服务，于是每次启动都失败。
+
+**现在的行为。** 探测失败时打印一行降级说明并继续监听：
+
+```text
+2026-12-09 07:51:02 [warn] Redis 不可用，已降级 · address=127.0.0.1:6379 · scope=限速退回本进程 · 在线状态未知 · limit=注册暂时返回 503 · hint=redis-server.exe --port 6379
+```
+
+- 注册保持失败关闭（`admission_unavailable` 503），不放开无全局配额的注册；
+- 资料查询、改名、媒体上传下载、管理端登录改用本进程固定窗口，键为作用域与来源网络的 HMAC 摘要，map 有上限；
+- 在线状态一律未知，历史与会话列表不受影响；
+- 连接事件在探测结束前静默，之后才打一行 warn，避免每两秒一条噪音。
+
+验证：离线套件 159 项通过，三个包类型检查通过，工作区契约通过；新增 `tests/s0/redis-degrade.test.ts` 覆盖断连探测、降级后注册仍关闭、查询与媒体可用、运行期降级和来源隔离。文档更新 [架构、部署与安全](docs/architecture/01-架构部署与安全.md) 的“Redis 不可用时的降级”与 `.env.example` 注释。
+
+未验证：真实 `pnpm run dev` 在 Redis 关闭时的启动（需要维护者在本机执行），以及 Redis 恢复后的回切（当前设计不自动回切，重启即恢复）。
+
 ## 2026-12-08 未读角标夹具时序与失败可观测性
 
 CI 报 `conversation row reports the unread count: settled at 2`：点“返回”后会话列表立即可见，但聊天面板还没卸载，第一条新消息被仍挂载的时间线标成已读。夹具已改为等待输入框 `detached` 后再发送。

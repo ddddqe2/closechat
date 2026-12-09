@@ -101,6 +101,7 @@ async function admitProfileRead(ctx: any, deps: SocialDeps, username: string): P
     ctx.status = 429;
     ctx.body = { code: 'rate_limited', message: '访问过于频繁，请稍后再试', data: null, request_id: ctx.state.requestId };
   } catch {
+    ctx.set('cache-control', 'no-store');
     ctx.status = 503;
     ctx.body = { code: 'admission_unavailable', message: '资料服务暂不可用', data: null, request_id: ctx.state.requestId };
   }

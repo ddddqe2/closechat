@@ -10,7 +10,7 @@
   <img src="assets/shot.png" alt="CloseChat" />
 </p>
 
-## 目录
+## 目录结构
 
 ```text
 closechat/
@@ -38,13 +38,3 @@ pnpm run check          # 工作区校验 + 测试（无需数据库）
 数据库、密钥、结构同步与两个服务入口见 [docs/05](docs/operations/05-数据库结构与运维.md)、
 [docs/03](docs/operations/03-PowerShell与CI.md) 与 [docs/06 管理面板](docs/operations/06-管理面板.md)。
 
-## 现状
-
-- 已完成：邀请码注册、Argon2id 登录与 HttpOnly 刷新 cookie、设备 DH 握手与 auth_key、AES-256-IGE 封包、
-  WS 投递/幂等/离线队列/在线租约、好友申请接受拒绝删除重加、会话摘要与倒序分页、可见已读、
-  独立管理端（bootstrap、TOTP、权限矩阵、动作票据、审计投递）。
-- 开发栈已核对：开发态与生产态同为两个端口，页面由同一进程内的 Vite 提供（聊天 113 ms、
-  管理 127 ms 生效且不整页重载），后端改动约 3.4 s 重启，单进程崩溃被隔离；
-  用 `node _bin/verify-dev.mjs --with-dev --full` 复跑，见 [docs/03](docs/operations/03-PowerShell与CI.md#开发栈验收)。
-- 图片、图文、引用和撤回沿用设备加密消息链路。对象存储与本地降级见 [媒体存储](docs/media/storage.md)，验证状态见 [交接](STATUS.md)。
-- 后续能力包括 Secret Chat/E2EE、群聊、通用文件附件、编辑、设备管理界面和密钥轮换。

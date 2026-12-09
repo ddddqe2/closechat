@@ -73,7 +73,11 @@ async function main(): Promise<void> {
   const kek = Buffer.from(readRequiredEnv('CLOSECHAT_KEK_KEY'), 'base64url');
   if (kek.length !== 32) throw new Error('CLOSECHAT_KEK_KEY must decode to 32 bytes');
 
-  const redis = createAdmissionRedis(readRequiredEnv('CLOSECHAT_REDIS_URL'));
+  const redisUrl = readRequiredEnv('CLOSECHAT_REDIS_URL');
+  const redisHost = new URL(redisUrl).host;
+  const redis = createAdmissionRedis(redisUrl);
+  let redisJudged = false;
+  redis.on('error', () => { if (redisJudged) log('warn', 'Redis 连接中断，登录限速按不可用处理'); });
   const limiter = new AdmissionLimiter(redis, readRequiredEnv('CLOSECHAT_RATE_LIMIT_HMAC_KEY'), readRequiredEnv('CLOSECHAT_REDIS_PREFIX'));
   const store = new AdminStore(business);
   const auditStore = new AuditStore(business, audit);
@@ -99,9 +103,18 @@ async function main(): Promise<void> {
     }
   }
 
-  await redis.connect();
-  await redis.ping();
-  log('redis', '← 连接正常', { address: new URL(readRequiredEnv('CLOSECHAT_REDIS_URL')).host });
+  await redis.connect().then(() => redis.ping()).catch(() => {
+    // 管理端登录限速退回进程内预算，其余能力不依赖 Redis。
+    redis.disconnect();
+    limiter.degrade();
+    log('warn', 'Redis 不可用，已降级', {
+      address: redisHost,
+      scope: '登录限速退回本进程',
+      hint: process.platform === 'win32' ? 'redis-server.exe --port 6379' : 'redis-server --port 6379',
+    });
+  });
+  redisJudged = true;
+  if (limiter.currentMode === 'redis') log('redis', '← 连接正常', { address: redisHost });
 
   const devPage: { current?: DevPage } = {};
   const app = createAdminApp({

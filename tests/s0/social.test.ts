@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { AdmissionLimiter } from '../../packages/api-server/src/rate-limit.ts';
 import { decorate, type SocialDeps } from '../../packages/api-server/src/social.ts';
 import type { ConversationState } from '../../packages/shared/src/protocol.ts';
 
